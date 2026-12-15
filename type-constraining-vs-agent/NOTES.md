@@ -313,6 +313,8 @@ Full tables: `analysis/results/step0_report.md` (regenerate with `python3 analys
   code; quota errors also trip a per-VM circuit breaker (`STOP`), leaving jobs pending. Whether the VMs' own IPs get
   enough free quota for 2,440 sessions is unknown: the pilot decides. Fallbacks need the user: an OpenCode Go
   subscription, or another provider through OpenCode (e.g. OpenRouter with a key), which changes the model.
+  **Decision (user, 2026-12-15): try the free tier first** (`opencode/big-pickle`, pilot then full). If the circuit
+  breaker trips, stop and ask; the fallback is decided then, not in advance.
 - **Setup per session**: workspace = `solution.ts` only (synth: problem comment + signature; translate: signature,
   Python source in the prompt; repair: the dataset's failing program, error in the prompt with paths renamed to
   `solution.ts`). `tcheck` = the grading check (program + hidden harness, `tsc --strict`). Denied: webfetch,
