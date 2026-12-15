@@ -159,9 +159,63 @@ Paper has no agentic type-checker baseline. Per-token constraining: no extra LLM
 well-typedness guarantee on termination. Agent loop: full-language coverage, can escape
 non-terminating generations, works with closed models. Likely complementary (hybrid arm).
 
+## Discussion: does "one check 99.4% of the time" support checking only at the end?
+
+Not directly. The statistic is per-token; end-checking depends on the per-sequence failure rate.
+
+- **Statistic.** Fig. 8 (Gemma 2 2B, HumanEval synthesis): first sampled token accepted at 99.4% of
+  steps (I read "cases" as token positions; the paper doesn't define it). For ~100 tokens (my
+  assumption), 0.994^100 ~ 0.55; for ~200 tokens ~ 0.30.
+- **Rejections overcount real errors.** Vanilla compile failures on HumanEval synthesis (Table 2, 159
+  problems x 4 seeds = 636): Gemma 2B 103 (~16%), Gemma 9B 45 (~7%), DS Coder 33B 26 (~4%),
+  Gemma 27B 15 (~2%). Gemma 2B's ~45% implied by the per-token rate is far above its 16% actual rate.
+  Reasons: the paper's checker is stricter than `tsc` (e.g. enforced annotations, §4), and the statistic is
+  measured on constrained trajectories.
+- **Failures are probably correlated** (recurring typing patterns, non-terminating generations, §6 / Fig. 9),
+  so independent resampling may help less than the independence model suggests.
+- **For end-checking:** vanilla failures are sparse for strong models. Expected LLM cost is roughly
+  tokens/P(success): ~1.2x at 84%, ~1.8x at 55%. Constraining costs no extra LLM tokens but ~1.4-1.5x
+  wall-clock in this prototype (Table 4). Likely crossover depending on model strength. Repair is
+  hard for small models: Gemma 2B fixes 33.5% / 25.8% of its failures on HumanEval / MBPP (§5.2).
+- **Distribution argument.** Rejecting complete samples draws from p(program | well-typed).
+  Per-token masking renormalizes locally and can distort the sequence distribution (cf. Park et al.,
+  *Grammar-Aligned Decoding*, NeurIPS 2024; not checked here). The two may differ in functional
+  correctness, not only compile rate. Paper's pass@1 gain on synthesis is modest (+3.5%).
+
+## Discussion: cost of CE_L and richer type systems (e.g. refinement types with SMT)
+
+Rough model (my own, illustrative). N tokens, t_LLM per-token inference, t_CE per completion-engine
+call, r extra calls per token from rejections, p = P(unconstrained sample passes):
+
+- Constrained: ~ N*t_LLM + N*(1+r)*t_CE
+- End-check: ~ (1/p) * (N*t_LLM + t_check)
+- Constraining wins roughly when t_CE*(1+r) < (1/p - 1)*t_LLM (ignoring one-off t_check). The affordable
+  per-token cost scales with how often unconstrained generation fails.
+
+Refinement types make CE_L harder, not just slower:
+- Prefix property needs "can this prefix be completed to a *verifiable* program", an existential question
+  over open holes, close to refinement-type synthesis (cf. Polikarpova, Kuraj, Solar-Lezama,
+  *Program Synthesis from Polymorphic Refinement Types*, PLDI 2016). Can be expensive or undecidable.
+- Must approximate: over-approximating loses the guarantee that termination yields a valid program;
+  under-approximating rejects valid tokens and can dead-end generation. The paper's engine is already
+  sound but incomplete (TypeScript subset, §4, §5.1).
+- Mitigations: tiered checks (syntax, simple types, SMT); incremental solving (push/pop);
+  **coarser granularity** (check refinements at statement/expression boundaries), a continuum between
+  per-token and end-of-sequence checking. Probably the most interesting design point.
+- Benefit side also grows: p can approach 0 for strong specs, making end-check resampling exponentially
+  expensive, and an agent gets SMT counterexamples as feedback. So the trade-off is not monotone in CE_L cost.
+
+### Candidate Task 2 (not started)
+- Compute vanilla compile@k (k <= 4) from the paper's raw HumanEval results (4 seeds per problem). Check
+  whether results are in the repo or only on Zenodo (paper's artifact).
+- Compare compile rate and pass@1 among compiling samples: end-rejection vs per-token constraining vs agent
+  with compiler feedback, at matched token / LLM-call budgets.
+
 ## Open questions
 
 - Compute budget for the comparison: tokens, wall-clock, or LLM calls? (Is wall-clock a metric we care about at all, given the unoptimized implementation?)
 - Available compute: local GPU, cluster or cloud? Decides whether 27B-34B models are feasible or we stay at 2B-9B.
 - Which open-weight models? (Constraint needs logits; the agent could use the same model.)
 - Hybrid arm: constraint inside an outer repair loop?
+- Compare on compile rate, or pass@1 among compiling samples? Pure resampling or an agent that sees compiler errors?
+- Intermediate granularity (check at statement boundaries) as an extra arm?
