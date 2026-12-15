@@ -1,0 +1,133 @@
+# Type-constrained decoding vs. type-checker agent
+
+Research question: is per-token type-constrained decoding better than letting an agent
+iterate against the type checker (rejection sampling at the end)?
+
+Reference paper: Niels Mündler, Jingxuan He, Hao Wang, Koushik Sen, Dawn Song, Martin Vechev.
+*Type-Constrained Code Generation with Language Models.* Proc. ACM Program. Lang. 9 (PLDI), Article 171, 2025.
+https://doi.org/10.1145/3729274 (arXiv 2504.09246)
+
+Reference implementation: https://github.com/eth-sri/type-constrained-code-generation
+Pinned at commit `3486122b3e980006d0f848cde1ea3d424e19dd42` (shallow clone, default branch, Dec 2026).
+
+Paper gaps relevant to us (from §5): no agentic/type-checker-loop baseline; only Gemma 2 2B/9B/27B,
+DeepSeek Coder 33B, CodeLlama 34B, Qwen2.5 32B; Repair task = one round of compiler feedback;
+type-constraining runs a *subset* of TypeScript, other features are "emulated" (§5.1).
+
+---
+
+## Task 1: Check the implementation of Algorithm 1
+
+**Status:** code review done (by reading); nothing executed yet (no torch/GPU in this container).
+Findings marked *unverified* need a stub-model test (see "Next steps").
+
+Scope: `typesafe_llm/sampling.py::sample_constrained` against Algorithm 1 (paper §2.1), plus how
+`experiments/main/inference_multiple.py` calls it. Parser/trie soundness is out of scope here.
+
+### Algorithm 1 (paper)
+
+```
+while true:
+    v := LLM(x ∘ s)
+    while true:                       # sample-and-check loop
+        t ~ v
+        if CE_L(s ∘ t): break         # s∘t is a valid prefix
+        elif t = EOS and s ∈ L: break
+        else: v[t] := 0; renormalize
+    if t = EOS: break
+    s := s ∘ t
+return s
+```
+
+### Verdict
+
+The core loop is a faithful implementation *as run in the experiments*. There are a few
+deviations and at least one probable bug.
+
+### What matches
+
+| Algorithm 1 | Implementation | Notes |
+|---|---|---|
+| `t ~ v`, check, zero out, renormalize | `sampling.py:229-259` | `torch.multinomial(probs, num_samples=try_top_k)` samples **without replacement**, which equals sequential "sample, reject, renormalize". Distributionally identical to the paper's loop. |
+| Greedy variant | `sampling.py:226` | `torch.topk` order, first valid token wins = argmax of the masked distribution. |
+| `CE_L(s∘t)` | `sampling.py:247-256` | Decodes the candidate to text (`true_next_token_mapping`, a decode diff against the prefix) and calls `incremental_parse(states, text)`. Non-empty state set = valid prefix. |
+| EOS only if `s ∈ L` | `sampling.py:222,242-246` | `eos_ok = any(s.accept for s in states)`. |
+| Check once per token, one LLM call per token | `sampling.py:210-213` | One forward pass per step. Rejections cost parser calls only. |
+| Experiments run the literal loop | `inference_multiple.py:114` | `try_top_k = 1e13`, so `min(try_top_k, vocab)` covers the whole vocabulary. The trie path (`sampling.py:260-293`) is effectively dead code in the paper's runs. |
+
+### Deviations from Algorithm 1 (behaviour differs; not necessarily bugs)
+
+1. **Trie fallback (`:260-293`)**: only reached if `try_top_k` is small. It masks the whole vocab via
+   the Poesia et al. trie, then samples from the masked logits. This is equivalent in distribution
+   to exhausting the loop. But it contradicts the paper's claim (§5.3) that masking the full
+   vocabulary times out. It only does so when top-k exhausts. The README's default (`try_top_k=3`)
+   exercises this path, while the experiments do not.
+2. **Constraint window (`update_prefix_prompt`, `:46-66`)**: constraining applies only between
+   `constrain_from` (the code fence `` ```typescript\n``) and `constrain_until` (`` ``` ``). The model is
+   unconstrained outside the window. Termination in the experiments is mostly "the closing fence was
+   generated" (`stop_on_end_constraint`, `:339-351`), **not** EOS. So the EOS branch of Algorithm 1
+   matters little in the headline numbers (see bug 1).
+3. **Semicolon injection (`process_semicolon`, `:97-111`, `:352-371`)**: after ≥5 consecutive
+   newlines the harness appends `;` itself. That token is *not* drawn from the LM. It also
+   resets the KV cache. This is an intervention beyond rejection sampling and is not in the paper's
+   Algorithm 1. It could be a confound when comparing to an agent baseline.
+4. **Special tokens (`:279-282` vs `:242-259`)**: the fallback masks all `tokenizer.all_special_ids`.
+   The top-k path only special-cases EOS. Other special tokens (`<pad>`, `<bos>`, ...) are decoded
+   to text and could be accepted by the parser inside string literals or comments. *Unverified.*
+5. **Final-state check**: Algorithm 1 returns `s` at EOS. The implementation returns on
+   fence, `max_tokens`, timeout, or exception, with the partial program (`:379-386`). This is
+   the paper's "non-termination" source of remaining errors (§6, Fig. 9). Report per-instance
+   `eos` flag and `crashed` when analysing results.
+
+### Probable bugs / hazards
+
+1. **EOS accepted after a rejected candidate is not treated as termination** (`:242-246` and
+   `:326-331`). *Unverified, by inspection.*
+   - Line 252 assigns `next_states` for every non-EOS candidate, including rejected ones, where it
+     becomes `[]`. Line 258 only copies it into `states` on success.
+   - When EOS is later accepted in the same loop (`found = True; break` at `:244-245`),
+     the termination check at `:328` reads `any(s.accept for s in next_states)`. This reads the stale `[]`, so
+     it is `False` and the function does not return.
+   - The EOS token's decoded text (e.g. `<eos>` for Gemma) is then appended to the program, and generation
+     continues.
+   - It does not trigger if EOS is the first candidate (stale `next_states` equals current `states`).
+     At step 0 it is unbound, giving `UnboundLocalError`, which `except Exception` swallows into the `crashed`
+     return slot.
+   - Likely rare in the paper's setup because the closing fence ends generation. It would matter more for
+     our own prompts if we don't use a fence.
+2. **README example crashes** (`:150`): `prompt.count(constrain_until)` with the default
+   `constrain_until=None` raises `TypeError`, before the `try`. With `constrain_from=None` the call would be
+   unconstrained anyway (`update_prefix_prompt` returns `constrain=False`). To use the constraint you
+   must pass both `constrain_from` and `constrain_until`.
+3. **Token index = token id assumption** (`:261-283`): the mask is indexed by position in
+   `sorted(vocab.values())`, which equals the token id only if ids are contiguous from 0. This is fine
+   for the models used, but should be checked for any new tokenizer. Affects only the fallback path.
+4. **`temperature=0` with `do_sample=False`** (`:227,295`): divides logits by 0. Only the logged resample
+   probabilities become NaN, since selection uses `argmax`. The experiments avoid this by using
+   `do_sample=temp != 0`.
+5. **Cost**: `true_next_token_mapping` decodes the entire prefix per candidate (`:69-78`). The
+   Table 4 overhead (39-52%) is for this unoptimised implementation, as the paper notes.
+
+### Implications for our experiments
+
+- To compare against an agent fairly, run the baseline with the **same** harness settings (temperature,
+  seed, `max_tokens`, 300 s timeout, fence-based stopping), and disable or account for `process_semicolon`.
+- Report the paper's metrics separately for instances that ended in EOS/fence vs. timeout/`max_tokens`.
+- Prefer the literal Algorithm 1 mode (`try_top_k` very large), as in the paper.
+- Constrained decoding needs logits. A frontier agent behind a black-box API cannot be constrained,
+  so the comparison is likely open-weight model + constraint vs. the same model + checker loop.
+
+### Next steps for Task 1
+
+- [ ] Stub-model test: pass a fake `model`/`tokenizer` to `sample_constrained` to confirm bug 1
+      (EOS accepted at rank ≥ 1 after a rejected token) and the special-token deviation. Needs torch CPU
+      plus the repo's deps; nothing downloaded from Hugging Face.
+- [ ] Check that `pytest test` passes in this container (parser only, no GPU).
+- [ ] Skim `typesafe_llm/trie.py` for `antimonotonic_filter` correctness (only matters if
+      `try_top_k` is small).
+
+## Open questions
+
+- Compute budget for the comparison: tokens, wall-clock, or LLM calls?
+- Which open-weight models? (Constraint needs logits; the agent could use the same model.)
+- Hybrid arm: constraint inside an outer repair loop?
