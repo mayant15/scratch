@@ -9,7 +9,7 @@ The VMs need only Docker. Built and smoke-tested on 2026-12-15 (see "Verified" b
 |---|---|
 | Docker Engine ≥ 24 with BuildKit (default since 23) | build/run the image; the Dockerfile uses a heredoc `RUN` |
 | ~3 GB free disk per image copy (image: 2.7 GB on disk, 690 MB compressed) | Python + Node + OpenCode + tokenizer + artifact |
-| Outbound HTTPS **at run time**: `openrouter.ai` (B), `opencode.ai` (C, Zen free models) | the only network the experiments use |
+| Outbound HTTPS **at run time**: `opencode.ai` (C, OpenCode Go), and the GPU machine's vLLM server, port 8000 (B; C with the vllm backend) | the only network the experiments use |
 | Outbound HTTPS **at build time only**: Docker Hub (or `mirror.gcr.io`), `deb.debian.org`, `registry.npmjs.org`, `pypi.org`/`files.pythonhosted.org`, `github.com`, `huggingface.co` | not needed on VMs that `docker load` a prebuilt image |
 | `rsync`, `flock`, `timeout`, `setsid`, GNU `xargs`, `curl` (Debian/Ubuntu: `rsync util-linux coreutils findutils curl`) | job workers (`infra/worker.sh`); `infra/00_probe.sh` checks them |
 | key-based `ssh` from the controller (your workstation or one VM) to every VM; controller has bash ≥ 4.4, ssh, rsync, awk, git | `infra/*.sh` |
@@ -24,7 +24,7 @@ Nothing else goes on the host: no Python, Node, `tsc`, torch, CUDA or Rust. Day-
 | Node.js | 20.16.0 | `tsc`, OpenCode | same as the artifact's `setup_env.sh` |
 | TypeScript (`tsc`) | 5.7.2, at `/opt/tsc`, on `PATH` | compile check (all arms) | artifact asks for `^5.7.2`. Flags: `--lib es2024 --target es2024 --strict` |
 | `@types/node` | **not installed** | — | parity check: `tsc` alone agrees with all shipped verdicts (922/922 syntax errors, 200/200 compiling, 200/200 type errors) |
-| OpenCode CLI (`opencode-ai`) | 1.19.6 | C | `opencode run -m provider/model --format json --dir …` confirmed in `--help` |
+| OpenCode CLI (`opencode-ai`) | 1.19.6 (latest on npm, 2026-11-17) | C | `opencode run -m provider/model --format json --dir …` confirmed in `--help` |
 | Python packages | exact pins in `docker/requirements.lock` (top level in `docker/requirements.txt`) | B, analysis | transformers 5.27.1 + jinja2 (tokenizer and chat template only), datasets 3.6.0, huggingface_hub, openai (OpenRouter client), attrs (artifact `util.py`), fire, tqdm |
 | Tokenizers: Qwen2.5-32B-Instruct, Gemma 2 27B (public mirror `unsloth/gemma-2-27b-it`) | baked in `HF_HOME=/opt/hf` | B (local chat template) | `HF_HUB_OFFLINE=1`: no Hugging Face at run time. Mirror verified: prompts match all 1,564 shipped Gemma 2 27B draws byte for byte |
 | HumanEval-TS (MultiPL-E `humaneval-ts`, test) | `/opt/data/humaneval-ts.jsonl`, 159 problems | B, C | names and prompts identical to the shipped results (159/159) |
@@ -63,7 +63,8 @@ for i in $(seq 1 10); do ssh "svivum-$i" 'docker run --rm --network none tcva:la
 ## Secrets (never in the image, the repo or the command line)
 
 On each VM, create a file readable only by you, for example `~/.config/tcva/secrets.env` (`chmod 600`), containing
-`OPENROUTER_API_KEY=…` (and an OpenCode Zen key if the free tier requires one). Pass it at run time:
+`OPENCODE_API_KEY=…` (C, OpenCode Go) and `VLLM_API_KEY=…` (B and C-on-vLLM; the same random string as on the GPU
+machine, whose server requires it). Pass it at run time:
 
 ```bash
 docker run --rm --env-file ~/.config/tcva/secrets.env -v "$PWD/runs:/work/runs" tcva:latest <command>
@@ -79,7 +80,7 @@ docker run --rm --env-file ~/.config/tcva/secrets.env -v "$PWD/runs:/work/runs" 
 - Qwen chat template renders offline; artifact `experiments.main.util` imports.
 - `pip freeze` in the image is identical to `docker/requirements.lock`.
 
-Not verified yet: OpenRouter and OpenCode Zen reachability from the VMs (step 1 `00_probe.sh`), and OpenCode
+Not verified yet: `opencode.ai` and vLLM-server reachability from the VMs (step 1 `00_probe.sh`), and OpenCode
 writing its state as uid 1000 inside a real session (C pilot).
 
 ## Run A image (GPU machine, not the VMs)
@@ -94,6 +95,7 @@ writing its state as uid 1000 inside a real session (C pilot).
   pyarrow 18.1.0 (unpinned dependencies have drifted).
 
 The host needs Docker and the NVIDIA container toolkit, ~80 GB of GPU memory for the 32–34B models in bf16, and
-~70 GB of disk for weights. Gated models (Gemma 2) need `HF_TOKEN` in the secrets file. `a/serve_vllm.sh`
-(vllm/vllm-openai:v0.35.0) serves Qwen2.5-32B-Instruct for B's option 2. The CPU variant was built and tested
+~70 GB of disk for weights. Gated models (Gemma 2) need `HF_TOKEN` in the secrets file. `serve/serve_vllm.sh`
+(vllm/vllm-openai:v0.35.0, same host, not at the same time as A) serves Qwen2.5-32B-Instruct for B and C-on-vLLM;
+it needs `VLLM_API_KEY` in that host's secrets file. The CPU variant was built and tested
 here; the CUDA variant has not been built here (its wheel URLs were checked to exist).

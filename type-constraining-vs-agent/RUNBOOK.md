@@ -36,15 +36,16 @@ Background is in `PLAN.md` (design) and `NOTES.md` (findings and the progress ch
 
 | # | Step | Commands | Gate (must hold before going on) | Time estimate |
 |---|---|---|---|---|
-| 1 | Probe | `infra/00_probe.sh` | 10 hosts: Docker usable, host tools present, `openrouter.ai` and `opencode.ai` reachable (any HTTP status, not `FAIL`) | < 1 min |
+| 1 | Probe | `infra/00_probe.sh` | 10 hosts: Docker usable, host tools present, `opencode.ai` reachable (any HTTP status, not `FAIL`); for B and for C on vLLM, run it as `infra/00_probe.sh http://GPU_HOST:8000/v1` once the server is up (step 8 prep): `vllm: …=200` (or 401 without the key) on all 10 hosts | < 1 min |
 | 2 | Setup | `infra/10_setup.sh` (on Docker Hub 429: `TCVA_REGISTRY=mirror.gcr.io/library/ infra/10_setup.sh`) | `ok: Version 5.7.2` on all 10 hosts | build 5–10 min the first time; image copy 0.7 GB per VM, 2–15 min in total depending on the controller's bandwidth |
 | 3 | Smoke test (no API) | `infra/20_dispatch.sh infra/experiments/smoke.env`, then `90_status.sh smoke` until idle, then `30_collect.sh smoke` | 2,440 results, `grep -c '"agree": false' state/smoke/results.jsonl` = 0 | ~2–5 min (measured: ~3.5 s per job per slot; 80 slots) |
 | 4 | C pipeline test (stub LLM, no API) | same with `infra/experiments/c_stub.env` | all jobs done, 0 failed; `"compiles"` false is expected | ~2 min |
-| 5 | **C pilot** (decision: free tier first; if it trips the circuit breaker, stop and ask the human which fallback to use: no fallback is pre-approved) | same with `infra/experiments/c_pilot.env` (108 sessions: 3 problems per family × 4 seeds) | no `STOPPED`; ≥ 95% of jobs done; run `analysis/runs_report.py` and look at wall-clock, steps, `peeked_harness`, timeouts | ~5–25 min (assumes 30–120 s per session, 10 concurrent). **Unknown until run**: the free tier's quota |
-| 6 | Re-estimate C | from the pilot report: `T_full ≈ 2,440 × median wall-clock / (10 × PARALLEL)`; check that the free quota survived 108 sessions | report the estimate to the human and **ask before step 7** if it exceeds 6 h or the quota looks tight | — |
+| 5 | **C pilot** (backend OpenCode Go, model `deepseek-v4.1-flash`; needs `OPENCODE_API_KEY` in the secrets file; if it trips the circuit breaker, stop and ask the human) | same with `infra/experiments/c_pilot.env` (108 sessions: 3 problems per family × 4 seeds) | no `STOPPED`; ≥ 95% of jobs done; run `analysis/runs_report.py` and look at wall-clock, steps, `peeked_harness`, timeouts | ~5–25 min (assumes 30–120 s per session, 10 concurrent). **Unknown until run**: the free tier's quota |
+| 6 | Re-estimate C | from the pilot report: `T_full ≈ 2,440 × median wall-clock / (10 × PARALLEL)`; check the Go usage spent by 108 sessions | report the estimate to the human and **ask before step 7** if it exceeds 6 h or the quota looks tight | — |
 | 7 | **C full** | `infra/experiments/c.env` (2,440 sessions) | as step 5 | ~1–4 h at `PARALLEL=2` (20 concurrent), if the quota holds |
 | 8a | B pipeline test (stub, no API) | `infra/experiments/b_stub.env` | 8 jobs done; every draw compiles at round 1 | ~1 min |
-| 8b | **B pilot** — **do not run until the human has chosen B's model** (see "B: model decision" below) | `infra/experiments/b_pilot.env` (10 problems × 3 families × 4 seeds), then `python3 analysis/runs_report.py state/b_pilot/results.jsonl --shipped <artifact>/experiments/main/results_paper --shipped-model <file-name form, e.g. google_gemma-2-27b-it>` | **validation gate**: round-0 error rate within sampling noise of the shipped unconstrained rate for the same model (Fisher exact, p > 0.05) on synth; no `STOPPED` | ~5–15 min |
+| 8 prep | vLLM server (GPU machine; **not while A runs there**) | `serve/serve_vllm.sh` on the GPU host (see "vLLM server" below); set `VLLM_URL` in `b_pilot.env` and `b.env` (they refuse to load while it says `CHANGE_ME`); add `VLLM_API_KEY` to every secrets file | probe line `vllm: …=200` from all 10 VMs | model download ~65 GB, then ~5 min to load |
+| 8b | **B pilot** | `infra/experiments/b_pilot.env` (10 problems × 3 families × 4 seeds), then `python3 analysis/runs_report.py state/b_pilot/results.jsonl --shipped <artifact>/experiments/main/results_paper --shipped-model Qwen_Qwen2.5-32B-Instruct` | **validation gate**: round-0 error rate within sampling noise of the shipped unconstrained rate for the same model (Fisher exact, p > 0.05) on synth; no `STOPPED` | ~5–15 min |
 | 8c | **B full** | `infra/experiments/b.env` (2,440 draws, R = 2, ≤ 7,320 calls) | as 8b | 2,440 × ~1.1–1.5 calls × 5–15 s / 40 concurrent ≈ 10–25 min; rate limits likely bind, so plan for up to ~1 h. Re-estimate from the pilot's median wall-clock |
 | 9 | A (GPU machine, not the VMs) — **do not run until the human provides a GPU machine and says go** | `docker build -f a/Dockerfile -t tcva-a:cu124 .` then `a/run_a_host.sh MODEL` per model; afterwards `python3 analysis/compile_at_k.py report --results runs_a/MODEL --out analysis/results/a_MODEL/report.md` | `torch ... cuda True` in `runs_a/MODEL/run_a.log`; first instances finish without tracebacks in `run_a.stderr.log` | from the shipped timings for all 3 families × K = 4 (one GPU like the paper's): Qwen2.5-32B 17 GPU-h, DeepSeek-Coder-33B 25, CodeLlama-34B 28, Gemma 2 2B/9B/27B 46/31/34 GPU-h, constrained. Unconstrained takes 4–18 GPU-h per model |
 
@@ -53,13 +54,25 @@ A takes ~17–46 GPU-hours per model for the constrained run.
 The estimates for C and B rest on assumed per-call latencies. Replace them with the pilot's measured median
 wall-clock (step 6).
 
-## B: model decision (pending)
+## vLLM server (B, and C with the vllm backend)
 
-B needs a completions endpoint for one of the paper's models, so that its round 0 can be validated against the
-shipped unconstrained results. As of 2026-12-15, OpenRouter serves only one paper model, Gemma 2 27B, and only from
-NextBit at int4. `b_pilot.env` and `b.env` default to that, and the validation gate decides whether int4 is close
-enough. The alternative is Qwen2.5-32B-Instruct in bf16 served by vLLM on a GPU machine (`a/serve_vllm.sh`, the same
-machine as A); see the comment block in `b.env`. **Ask the human which to use before step 8b.**
+`serve/serve_vllm.sh` serves Qwen2.5-32B-Instruct (bf16, the paper's weights) with an OpenAI-compatible API on port
+8000 of the GPU machine. Decision (human, 2026-12-15): B uses it, not OpenRouter (which does not serve this model).
+- It runs with `--generation-config vllm`, so Qwen's `generation_config.json` (top_p 0.8, top_k 20, repetition
+  penalty 1.05) is not applied; B also sends temperature 1, top_p 1, top_k −1, repetition penalty 1, which is the
+  artifact's plain softmax sampling.
+- Put `VLLM_API_KEY=…` (any long random string) in the GPU host's secrets file and in each VM's: the server
+  requires it, and B and C send it.
+- A cannot use this server: constrained decoding masks logits inside the artifact's own decoding loop, which needs
+  the model in-process. A and the server need the same GPUs, so run them one after the other, never together
+  (`docker stop tcva-vllm` before A).
+
+## C backends
+
+`TCVA_OC_BACKEND` in `c_pilot.env` and `c.env`: `go` (default; OpenCode Go, `OPENCODE_API_KEY`), `vllm` (the server
+above, same weights as A and B; set `VLLM_URL` and `TCVA_OC_VLLM_URL=$VLLM_URL`), or `zen` (OpenCode's free model;
+its free quota was exhausted from our test container). Changing backend or model starts a different experiment:
+use a new experiment name so results do not mix.
 
 ## A: running on a GPU machine
 
@@ -100,7 +113,7 @@ Per-job logs on the VMs are in `~/tcva/runs/EXP/logs/JOB.ATTEMPT.log`. After col
 ## What C is (for interpreting results)
 
 C is context, not a head-to-head comparison:
-- one OpenCode session per (problem, seed) with OpenCode's default free model (`opencode/big-pickle`, recorded per result);
+- one OpenCode session per (problem, seed), by default on OpenCode Go with `deepseek-v4.1-flash` (backend and model recorded per result);
 - a fresh workspace holding only `solution.ts`, and the `tcheck` command (`tsc --strict` on `solution.ts` + the hidden test harness);
 - no web access and no subagents, at most 30 agent steps and 600 s per session;
 - grading uses the same compile check as every arm (`common/compile_check.py`).

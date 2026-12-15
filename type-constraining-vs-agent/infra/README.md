@@ -6,7 +6,7 @@ and curl; `00_probe.sh` checks for them. Image contents are listed in `../DEPEND
 
 | Script | What it does |
 |---|---|
-| `00_probe.sh` | Read-only. CPU, RAM, disk, host tools, Docker, image ID and `tsc` version, reachability of openrouter.ai and opencode.ai from inside the container, and the secrets file (key names only, never values). |
+| `00_probe.sh` | Read-only. CPU, RAM, disk, host tools, Docker, image ID and `tsc` version, reachability of opencode.ai (and, given a URL argument, the vLLM server's `/models`) from inside the container, and the secrets file (key names only, never values). |
 | `10_setup.sh [--no-build] [--sync-only]` | Idempotent. Copies the code to `~/tcva/repo` on every VM, builds the image on the first host, copies it (`docker save \| docker load`) where the image ID differs, and checks `tsc` accepts a valid program and rejects an invalid one. |
 | `20_dispatch.sh experiments/NAME.env` | Builds the job list inside the image and drops jobs already done on any VM. Shards the rest by problem, so all seeds of a problem go to one VM, and starts one background worker per VM. Run it again to resume: done jobs are skipped and failed ones retried. It refuses while a worker for that experiment is still running. |
 | `90_status.sh NAME` | Per VM: running or idle, shard size, done, failed, live containers, retries. |

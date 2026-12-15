@@ -37,7 +37,8 @@ class H(BaseHTTPRequestHandler):
         msgs = body["messages"]
         n_results = sum(m["role"] == "tool" for m in msgs)
         last_tool = next((m for m in reversed(msgs) if m["role"] == "tool"), None)
-        print(json.dumps({"tools": tools, "n_results": n_results,
+        print(json.dumps({"model": body.get("model"), "auth": self.headers.get("Authorization"),
+                          "tools": tools, "n_results": n_results,
                           "last_tool_result": (str(last_tool["content"])[:300] if last_tool else None)}),
               file=sys.stderr, flush=True)
         if not tools:

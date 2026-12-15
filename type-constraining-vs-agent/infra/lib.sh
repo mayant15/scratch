@@ -92,6 +92,9 @@ load_exp() {
     [[ -n "${!v:-}" ]] || die "$EXP_FILE: $v is not set"
   done
   [[ "$EXP" =~ ^[A-Za-z0-9_.-]+$ ]] || die "EXP must match [A-Za-z0-9_.-]+"
+  if grep -q CHANGE_ME "$EXP_FILE" && [[ "${ENV_VARS:-} ${RUNNER}" == *CHANGE_ME* ]]; then
+    die "$EXP_FILE still contains CHANGE_ME (e.g. VLLM_URL): fill it in first"
+  fi
 }
 
 # Name of an experiment given either a name or a path to its .env file.

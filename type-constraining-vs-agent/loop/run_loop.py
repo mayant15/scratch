@@ -2,8 +2,10 @@
 """Run B: sample, check with tsc, retry with (program, error) up to R times. One draw per job.
 
 Prompts are the artifact's (common/tasks.py), templated locally with the model's chat template and prefilled with
-"```typescript\\n" + the signature line, as in inference_multiple.py:259-263. Generation uses an OpenAI-compatible
-*completions* endpoint (OpenRouter, or a self-hosted vLLM server), temperature 1, max 1000 tokens, stop "```".
+"```typescript\\n" + the signature line, as in inference_multiple.py:259-263. Generation uses the *completions*
+endpoint of a vLLM server (serve/serve_vllm.sh) with the paper's weights, sampling as the artifact does
+(typesafe_llm/sampling.py: softmax(logits / T), no top-p/top-k/penalties): temperature 1, top_p 1, top_k -1,
+repetition_penalty 1, max 1000 tokens, stop "```".
 
 Round 0 is the artifact's own prompt (for repair: with the dataset's failing program and error). Round r >= 1 is the
 artifact's repair prompt (inference_multiple_repair.py:202-228) built on B's latest attempt and its tsc error; only
@@ -11,13 +13,12 @@ the latest (program, error) is passed, not the whole history. B stops at the fir
 result is that program, else the last attempt. A (constrained decoding) never sees any history.
 
 Runner contract: see infra/runners/smoke.py. Settings (environment, from the experiment's ENV_VARS / secrets):
-  TCVA_B_BASE_URL   default https://openrouter.ai/api/v1
-  TCVA_B_MODEL      model id at that endpoint (required)
+  TCVA_B_BASE_URL   the vLLM server, e.g. http://GPU_HOST:8000/v1 (required)
+  TCVA_B_MODEL      model id at that endpoint (default Qwen/Qwen2.5-32B-Instruct)
   TCVA_B_TOKENIZER  HF id whose chat template is used (default Qwen/Qwen2.5-32B-Instruct); also decides the
                     artifact's Qwen-only system line ("Do not include test cases in the code.")
-  TCVA_B_PROVIDER   optional JSON for OpenRouter's "provider" routing field (pin provider / quantization)
   TCVA_B_R          retries after the first attempt (default 2)
-  OPENROUTER_API_KEY or TCVA_B_API_KEY  from the secrets file (not needed for a local vLLM server)
+  VLLM_API_KEY      from the secrets file, if the server was started with one
 """
 import argparse
 import json
@@ -35,7 +36,10 @@ from common.compile_check import check  # noqa: E402
 from common.tasks import TARGET, artifact, compilable, load_instance  # noqa: E402
 
 RETRY = 75
-MAX_TOKENS, TEMPERATURE, STOP = 1000, 1.0, ["```"]
+MAX_TOKENS, STOP = 1000, ["```"]
+# Plain temperature-1 sampling from the full distribution, as the artifact; explicit, because vLLM would otherwise
+# apply the model's generation_config.json (Qwen2.5: top_p 0.8, top_k 20, repetition_penalty 1.05).
+SAMPLING = {"temperature": 1.0, "top_p": 1.0, "top_k": -1, "repetition_penalty": 1.0}
 REPAIR_WORDING = "Compiling this code produced an error:\n{err}\n\nWrite the program again, and make sure to fix the error this time."
 
 
@@ -88,14 +92,16 @@ def render(msgs, tok_name, signature):
     return text + f"```{TARGET.lower()}\n" + signature
 
 
+def model_id():
+    return os.environ.get("TCVA_B_MODEL", "Qwen/Qwen2.5-32B-Instruct")
+
+
 def complete(prompt, seed):
-    base = os.environ.get("TCVA_B_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/")
-    body = {"model": os.environ["TCVA_B_MODEL"], "prompt": prompt, "max_tokens": MAX_TOKENS,
-            "temperature": TEMPERATURE, "stop": STOP, "seed": seed}
-    if os.environ.get("TCVA_B_PROVIDER"):
-        body["provider"] = json.loads(os.environ["TCVA_B_PROVIDER"])
+    base = os.environ["TCVA_B_BASE_URL"].rstrip("/")
+    body = {"model": model_id(), "prompt": prompt, "max_tokens": MAX_TOKENS, "stop": STOP, "seed": seed,
+            **SAMPLING}
     headers = {"Content-Type": "application/json"}
-    key = os.environ.get("TCVA_B_API_KEY") or os.environ.get("OPENROUTER_API_KEY")
+    key = os.environ.get("VLLM_API_KEY")
     if key:
         headers["Authorization"] = f"Bearer {key}"
     req = urllib.request.Request(base + "/completions", data=json.dumps(body).encode(), headers=headers)
@@ -110,7 +116,7 @@ def complete(prompt, seed):
         raise Retryable(f"HTTP {e.code}: {msg}")
     except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
         raise Retryable(str(e))
-    if "error" in d:  # OpenRouter can return an error object with HTTP 200
+    if "error" in d:  # some servers return an error object with HTTP 200
         code = (d["error"] or {}).get("code")
         if code in (401, 402, 403):
             raise Fatal(json.dumps(d["error"])[:500])
@@ -119,7 +125,7 @@ def complete(prompt, seed):
     usage = d.get("usage") or {}
     return {"text": ch.get("text") or "", "finish_reason": ch.get("finish_reason"),
             "prompt_tokens": usage.get("prompt_tokens"), "completion_tokens": usage.get("completion_tokens"),
-            "provider": d.get("provider"), "served_model": d.get("model"), "latency_s": round(time.time() - t0, 2)}
+            "served_model": d.get("model"), "latency_s": round(time.time() - t0, 2)}
 
 
 def main():
@@ -156,8 +162,8 @@ def main():
     tmp = Path(a.out + ".tmp")
     tmp.write_text(json.dumps({
         "job_id": a.job_id, "arm": "B", "family": a.family, "key": a.key, "seed": int(a.seed),
-        "instance_id": inst["instance_id"], "model": os.environ["TCVA_B_MODEL"], "tokenizer": tok_name,
-        "base_url": os.environ.get("TCVA_B_BASE_URL", "https://openrouter.ai/api/v1"), "R": R,
+        "instance_id": inst["instance_id"], "model": model_id(), "tokenizer": tok_name,
+        "base_url": os.environ["TCVA_B_BASE_URL"], "sampling": SAMPLING, "R": R,
         "compiles": last["compiles"], "compiler_output": last["compiler_output"], "program": last["program"],
         "calls": len(rounds), "n_tsc": len(rounds), "rounds": rounds,
         "tokens": {"input": sum(x["prompt_tokens"] or 0 for x in rounds),

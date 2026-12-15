@@ -8,6 +8,10 @@ Progress is tracked in the checklist at the top of `NOTES.md`.
 - 2026-12-15: OpenRouter does not serve Qwen2.5-32B-Instruct; B is endpoint-agnostic and its model is pending a
   decision (NOTES.md, "Implementing B and A: findings"). A is implemented (`a/`) but needs a GPU machine to run.
   How to run everything: RUNBOOK.md.
+- 2026-12-15 (user): OpenRouter dropped. B runs Qwen2.5-32B-Instruct bf16 on our own vLLM server
+  (`serve/serve_vllm.sh`, GPU machine, not concurrently with A). C defaults to OpenCode Go (`deepseek-v4.1-flash`),
+  with the vLLM server as an option (same weights as A and B). A cannot use a server: it needs logits in-process.
+  Sections below that mention OpenRouter or a free model are superseded by this entry.
 
 ## Context
 
@@ -20,7 +24,7 @@ answers change the design:
   return them, hosted open-weight APIs are inconsistent on `top_logprobs`/`logit_bias`, and CPU inference is too slow. A's numbers
   come from the **shipped constrained results** in the artifact (`results_paper/*_c.jsonl`).
 - **Benchmark: HumanEval-TS only** (MultiPL-E `humaneval-ts`, 159 problems). No MBPP.
-- **Run C** (OpenCode, free model, context only) runs **first**; **Run B** (`tsc` retry loop) uses **OpenRouter** with
+- **Run C** (OpenCode; Go by default, or our vLLM server; context only) runs **first**; **Run B** (`tsc` retry loop) uses **our vLLM server** with
   **Qwen2.5-32B-Instruct** (a paper model, so shipped results exist for it).
 - **Metric: compile@K only** (tests are not run).
 
@@ -77,7 +81,7 @@ answers change the design:
   (fresh workspace each), so compile@1..4 can be computed for C. Pilot on 3 problems, then synth (159), translate and repair, as far as the
   free tier allows; report which families completed.
 
-### 3. Run B: `loop/run_loop.py` on OpenRouter
+### 3. Run B: `loop/run_loop.py` on our vLLM server (was: OpenRouter)
 - Imports from the artifact (unmodified): `format_prompt_to_question`, system prompts, `extract_code`, `cutoff`.
 - Generation: OpenRouter text-completions endpoint with the locally templated prompt (Qwen tokenizer only), `temperature 1`, `max_tokens 1000`,
   `stop ["```"]`, `seed` (recorded; may be ignored). Program = prefill + completion. Verify OpenRouter serves Qwen2.5-32B-Instruct on the
@@ -133,5 +137,6 @@ answers change the design:
 - C pilot checks the workspace (tests not runnable by the agent) and log capture; B validation gate, then pilot.
 
 ## Open items
-- OpenRouter: Qwen2.5-32B-Instruct availability on the completions endpoint, provider pinning, budget cap.
-- OpenCode free-tier rate limits and data terms.
+- ~~OpenRouter: Qwen2.5-32B-Instruct availability~~ resolved: not served; self-hosted vLLM instead.
+- A GPU machine for the vLLM server and A; the Go model for C.
+- OpenCode Go rate limits and data terms.

@@ -17,9 +17,11 @@ class H(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         repair = "Compiling this code produced an error" in body["prompt"]
         text = GOOD if repair else BAD
-        print(json.dumps({"repair_turn": repair, "seed": body.get("seed"), "stop": body.get("stop"),
-                          "auth": "Authorization" in self.headers}), file=sys.stderr, flush=True)
-        out = {"id": "stub", "object": "text_completion", "model": body["model"], "provider": "stub",
+        print(json.dumps({"repair_turn": repair, "model": body.get("model"), "seed": body.get("seed"),
+                          "stop": body.get("stop"), "auth": self.headers.get("Authorization"),
+                          **{k: body.get(k) for k in ("temperature", "top_p", "top_k", "repetition_penalty")}}),
+              file=sys.stderr, flush=True)
+        out = {"id": "stub", "object": "text_completion", "model": body["model"], 
                "choices": [{"index": 0, "text": text, "finish_reason": "stop"}],
                "usage": {"prompt_tokens": len(body["prompt"]) // 4, "completion_tokens": len(text) // 4}}
         data = json.dumps(out).encode()

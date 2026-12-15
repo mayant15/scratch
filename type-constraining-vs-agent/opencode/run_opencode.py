@@ -2,10 +2,19 @@
 """Run C: one OpenCode session per job, in a fresh workspace, with `tcheck` (tsc --strict + hidden harness).
 
 Runner contract: see infra/runners/smoke.py. Settings (environment, from the experiment's ENV_VARS):
-  TCVA_OC_MODEL     provider/model                     (default opencode/big-pickle, OpenCode's default free model)
+  TCVA_OC_BACKEND   go (default) | vllm | zen
+                    go:   OpenCode Go subscription, provider "opencode-go"; key OPENCODE_API_KEY (secrets file)
+                    vllm: our vLLM server (serve/serve_vllm.sh), e.g. the paper's Qwen2.5-32B-Instruct, so C runs the
+                          same weights as A and B; TCVA_OC_VLLM_URL = http://GPU_HOST:8000/v1, key VLLM_API_KEY if set
+                    zen:  OpenCode Zen as configured by OpenCode itself (e.g. the free opencode/big-pickle)
+  TCVA_OC_MODEL     model id at the backend            (go: default deepseek-v4.1-flash; vllm: default
+                                                        Qwen/Qwen2.5-32B-Instruct; zen: default big-pickle)
   TCVA_OC_STEPS     max agent iterations               (default 30)
   TCVA_OC_TIMEOUT   seconds per session                (default 600; a timed-out session is a result, not a retry)
-  TCVA_OC_PROVIDER  optional JSON merged into opencode.json "provider" (tests use a local stub)
+  TCVA_OC_PROVIDER  optional JSON provider block; overrides the backend (tests use a local stub)
+The go and vllm providers are declared in each session's opencode.json (OpenAI-compatible). OpenCode 1.19.6 (latest,
+2026-11-17) does know "opencode-go" from the models.dev catalog it fetches at run time (listed only when
+OPENCODE_API_KEY is set); declaring it pins the URL and model in the run's config instead of a live catalog.
 
 Workspace: solution.ts only. synth: the MultiPL-E prompt (doc comment + signature); translate: the signature;
 repair: the dataset's failing program. The test harness is outside the workspace. The final solution.ts is graded
@@ -32,9 +41,44 @@ RETRY = 75  # exit code: let the worker retry the job later
 # Provider-side failures are not results. QUOTA (exhausted quota, bad key): retrying now is pointless, so the runner
 # also writes /work/out/STOP and the worker leaves the remaining jobs pending until the next dispatch.
 # TRANSIENT (rate limits, API errors): the worker retries with backoff.
-QUOTA = re.compile(r"Free usage limit|usage limit reached|insufficient (credits|quota)|401 Unauthorized|"
-                   r"invalid api key|no credits", re.I)
+QUOTA = re.compile(r"Free usage limit|usage limit reached|limit reached|insufficient (credits|quota)|"
+                   r"401 Unauthorized|invalid api key|Invalid credential|no credits|subscription", re.I)
 TRANSIENT = re.compile(r"rate.?limit|429|AI_APICallError|AI_RetryError", re.I)
+
+GO_URL = "https://opencode.ai/inference/go/openai/v1"  # models.dev "opencode-go" api (2026-12)
+DEFAULT_MODEL = {"go": "deepseek-v4.1-flash", "vllm": "Qwen/Qwen2.5-32B-Instruct", "zen": "big-pickle"}
+
+
+def openai_compatible(name, url, key_env, model):
+    """A provider block for opencode.json; the model alias has no '/' so OpenCode can parse provider/alias."""
+    alias = re.sub(r"[^A-Za-z0-9._-]", "-", model).lower()
+    return {name: {"npm": "@ai-sdk/openai-compatible", "name": name,
+                   "options": {"baseURL": url, "apiKey": "{env:%s}" % key_env},
+                   "models": {alias: {"id": model, "name": model, "tool_call": True}}}}, f"{name}/{alias}"
+
+
+def backend_config():
+    """(provider block or None, model string for `opencode run -m`, backend label)."""
+    if os.environ.get("TCVA_OC_PROVIDER"):  # explicit override (tests)
+        return json.loads(os.environ["TCVA_OC_PROVIDER"]), os.environ["TCVA_OC_MODEL"], "custom"
+    backend = os.environ.get("TCVA_OC_BACKEND", "go")
+    if backend not in DEFAULT_MODEL:
+        raise SystemExit(f"unknown TCVA_OC_BACKEND {backend}")
+    model = os.environ.get("TCVA_OC_MODEL", DEFAULT_MODEL[backend])
+    if backend == "zen":
+        return None, model if "/" in model else f"opencode/{model}", backend
+    if backend == "go":
+        if not os.environ.get("OPENCODE_API_KEY"):
+            raise SystemExit("backend go needs OPENCODE_API_KEY (secrets file, NEEDS_SECRETS=1)")
+        prov, m = openai_compatible("opencode-go", GO_URL, "OPENCODE_API_KEY", model)
+        return prov, m, backend
+    url = os.environ.get("TCVA_OC_VLLM_URL")
+    if not url:
+        raise SystemExit("backend vllm needs TCVA_OC_VLLM_URL")
+    os.environ.setdefault("VLLM_API_KEY", "none")  # vLLM without --api-key ignores the header
+    prov, m = openai_compatible("vllm", url, "VLLM_API_KEY", model)
+    return prov, m, backend
+
 
 PERMISSIONS = {  # non-interactive, no web, no subagents, nothing outside the workspace
     "read": "allow", "edit": "allow", "glob": "allow", "grep": "allow", "list": "allow", "bash": "allow",
@@ -103,7 +147,7 @@ def main():
     for a in ("--job-id", "--family", "--key", "--seed", "--out"):
         ap.add_argument(a, required=True)
     a = ap.parse_args()
-    model = os.environ.get("TCVA_OC_MODEL", "opencode/big-pickle")
+    provider, model, backend = backend_config()
     steps = int(os.environ.get("TCVA_OC_STEPS", "30"))
     timeout = float(os.environ.get("TCVA_OC_TIMEOUT", "600"))
 
@@ -121,8 +165,8 @@ def main():
     cfg = {"$schema": "https://opencode.ai/config.json", "model": model, "share": "disabled", "autoupdate": False,
            "snapshot": False, "lsp": False, "formatter": False, "permission": PERMISSIONS,
            "agent": {"build": {"steps": steps}}}
-    if os.environ.get("TCVA_OC_PROVIDER"):
-        cfg["provider"] = json.loads(os.environ["TCVA_OC_PROVIDER"])
+    if provider:
+        cfg["provider"] = provider
     (ws / "opencode.json").write_text(json.dumps(cfg, indent=1))
 
     env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "TCVA_HARNESS": str(job / "harness.ts"),
@@ -171,7 +215,7 @@ def main():
     tmp = Path(a.out + ".tmp")
     tmp.write_text(json.dumps({
         "job_id": a.job_id, "arm": "C", "family": a.family, "key": a.key, "seed": int(a.seed),
-        "instance_id": inst["instance_id"], "model": model, "opencode_version": version, "max_steps": steps,
+        "instance_id": inst["instance_id"], "backend": backend, "model": model, "opencode_version": version, "max_steps": steps,
         "compiles": ok, "compiler_output": out[:4000], "program": program,
         "exit_code": p.returncode, "timed_out": timed_out, "wall_s": round(wall, 2),
         "n_tcheck": len(tchecks), "tcheck_ok_seq": [t["ok"] for t in tchecks], "peeked_harness": peeked,

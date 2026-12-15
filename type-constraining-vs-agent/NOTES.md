@@ -35,7 +35,9 @@ Tick items with the date and a pointer to results or commits. Design: `PLAN.md`.
 - [x] 3a. B implemented (`loop/run_loop.py`): prompts byte-identical to all 1,631 shipped Qwen2.5-32B and 1,564 shipped
   Gemma 2 27B HumanEval draws; stub test end to end incl. retries; `runs_report.py` has the R' table and the
   validation gate (2026-12-15)
-- [ ] 3b. B model decision (OpenRouter Gemma 2 27B int4 vs. self-hosted Qwen2.5-32B bf16), then pilot + gate, full run
+- [x] 3b. B model decision (user, 2026-12-15): Qwen2.5-32B-Instruct bf16 on our vLLM server (`serve/serve_vllm.sh`),
+  not OpenRouter. C defaults to OpenCode Go, with vLLM as an option.
+- [ ] 3c. B on the VMs: vLLM server up, pilot + validation gate, full run
 - [x] A implemented (`a/`): GPU image + runner around the unmodified artifact; tested on CPU with Qwen2.5-0.5B-Instruct
   (all 3 families, constrained + unconstrained, problem 0) (2026-12-15)
 - [ ] A run: needs a GPU machine (~80 GB GPU memory for 32-34B, 17-46 GPU-h per model constrained)
@@ -391,3 +393,20 @@ Still open:
 - Intermediate granularity (check at statement boundaries) as an extra arm?
 - OpenRouter: Qwen2.5-32B-Instruct on the completions endpoint, provider pinning, budget cap.
 - OpenCode free-tier rate limits and data terms.
+
+## vLLM server and C backends, 2026-12-15
+
+- **Decision (user):** drop OpenRouter. One vLLM server (`serve/serve_vllm.sh`, Qwen2.5-32B-Instruct bf16) serves B,
+  and C when `TCVA_OC_BACKEND=vllm`. C defaults to OpenCode Go (`deepseek-v4.1-flash`, model to be confirmed). This
+  supersedes "free tier first" for C.
+- **A cannot use the server.** Algorithm 1 masks the next-token distribution inside the artifact's own decoding loop
+  (a prefix-automaton check per candidate token), which needs logits in-process; an OpenAI-style server returns
+  sampled text (at best top-k logprobs). A and the server run on the same GPUs, one after the other.
+- **Sampling parity:** vLLM applies the model's `generation_config.json` by default; Qwen2.5's sets top_p 0.8,
+  top_k 20, repetition penalty 1.05. The artifact samples from the plain softmax at T = 1. So the server runs with
+  `--generation-config vllm` and B sends temperature 1, top_p 1, top_k −1, repetition penalty 1 explicitly. Without
+  this, B's round 0 would not match the shipped unconstrained results (the validation gate).
+- **OpenCode Go:** 1.19.6 is the latest OpenCode release (npm, 2026-11-17). Its providers come from the models.dev
+  catalog at run time; `opencode-go` is listed only when `OPENCODE_API_KEY` is set (an earlier note here, that 1.19.6
+  lacks it, was wrong). The runner still declares the provider in `opencode.json` to pin the URL in the run's config.
+  A bad key returns "Invalid credential"; the runner treats it like a quota error (circuit breaker, no retries).
