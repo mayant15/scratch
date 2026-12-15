@@ -126,8 +126,42 @@ deviations and at least one probable bug.
 - [ ] Skim `typesafe_llm/trie.py` for `antimonotonic_filter` correctness (only matters if
       `try_top_k` is small).
 
+## Discussion: how the reference implementation runs inference
+
+Established from reading `sampling.py` (not executed).
+
+- **Local, not API.** Hugging Face `transformers`: `AutoModelForCausalLM.from_pretrained(...).to(device)`
+  (`sampling.py:185`). One forward pass per generated token (`:210`); the next-token logits come from
+  `logits[:, -1, :]` (`:213`). The accept/reject loop, softmax, `multinomial`/`topk` run in Python.
+- **Needs full logits.** Black-box APIs return sampled tokens only, so the constrained arm
+  needs an open-weight model that we host (also stated in paper §6).
+- **KV cache** via `DynamicCache`, except `gemma-2-*`, `octocoder`, `opt-*`, where it is disabled
+  (`:144`) and the full sequence is re-fed every step. This inflates the Gemma overhead in Table 4.
+- **Devices:** `device` arg accepts `cuda`/`mps`/`cpu`. The paper's runs assume NVIDIA GPUs
+  (80 GB, CUDA 12.4+, flash-attn). The parser and type search are pure-Python and run on the CPU.
+- **CPU/GPU traffic per token.** Logits stay on the GPU. Only token ids/scalars cross (`.item()`
+  syncs), but every candidate check adds a sync, a full-prefix text decode
+  (`true_next_token_mapping`) and a Python parser call. This is far heavier than usual decoding,
+  where one small sync per token is normal.
+- **Production comparison.** Serving engines such as vLLM (Kwon et al., *Efficient Memory Management
+  for Large Language Model Serving with PagedAttention*, 2023) batch sequences and overlap CPU work with GPU compute.
+  Grammar-constrained decoding in Outlines (Willard & Louf, *Efficient Guided Generation for Large
+  Language Models*, 2023) and XGrammar (Dong et al., *XGrammar: Flexible and Efficient Structured
+  Generation Engine for Large Language Models*, 2024) precomputes per-state token masks. Type
+  constraints depend on program context and cannot be precomputed that way.
+- **Consequence for the comparison.** Wall-clock overstates the constraint's cost (paper: median
+  +39-52%, Table 4, unoptimized Python). Prefer accuracy vs. tokens / LLM calls, and report parser time
+  separately to project a faster implementation.
+
+### Where this leaves the research question
+
+Paper has no agentic type-checker baseline. Per-token constraining: no extra LLM calls and a
+well-typedness guarantee on termination. Agent loop: full-language coverage, can escape
+non-terminating generations, works with closed models. Likely complementary (hybrid arm).
+
 ## Open questions
 
-- Compute budget for the comparison: tokens, wall-clock, or LLM calls?
+- Compute budget for the comparison: tokens, wall-clock, or LLM calls? (Is wall-clock a metric we care about at all, given the unoptimized implementation?)
+- Available compute: local GPU, cluster or cloud? Decides whether 27B-34B models are feasible or we stay at 2B-9B.
 - Which open-weight models? (Constraint needs logits; the agent could use the same model.)
 - Hybrid arm: constraint inside an outer repair loop?
