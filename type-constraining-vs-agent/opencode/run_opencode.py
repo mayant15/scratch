@@ -12,9 +12,11 @@ Runner contract: see infra/runners/smoke.py. Settings (environment, from the exp
   TCVA_OC_STEPS     max agent iterations               (default 30)
   TCVA_OC_TIMEOUT   seconds per session                (default 600; a timed-out session is a result, not a retry)
   TCVA_OC_PROVIDER  optional JSON provider block; overrides the backend (tests use a local stub)
-The go and vllm providers are declared in each session's opencode.json (OpenAI-compatible). OpenCode 1.19.6 (latest,
-2026-11-17) does know "opencode-go" from the models.dev catalog it fetches at run time (listed only when
-OPENCODE_API_KEY is set); declaring it pins the URL and model in the run's config instead of a live catalog.
+Targets OpenCode 2.x (npm @opencode/cli, pinned 2.5.1 in docker/Dockerfile), run with --standalone (a private server
+per session, not the shared background service). opencode.json uses the V1-style keys `permission` and `provider`:
+2.5.1 marks them deprecated but still translates them (bash -> shell, task -> subagent; checked with
+`opencode debug agents`). The go and vllm providers are declared there (OpenAI-compatible) to pin URL and model in
+the run's config rather than rely on the models.dev catalog OpenCode fetches at run time.
 
 Workspace: solution.ts only. synth: the MultiPL-E prompt (doc comment + signature); translate: the signature;
 repair: the dataset's failing program. The test harness is outside the workspace. The final solution.ts is graded
@@ -80,11 +82,14 @@ def backend_config():
     return prov, m, backend
 
 
-PERMISSIONS = {  # non-interactive, no web, no subagents, nothing outside the workspace
-    "read": "allow", "edit": "allow", "glob": "allow", "grep": "allow", "list": "allow", "bash": "allow",
-    "todowrite": "allow", "webfetch": "deny", "websearch": "deny", "task": "deny", "question": "deny",
-    "external_directory": "deny", "skill": "deny",
+# Deny by default, then allow file tools and the shell. Order matters (later rules win). 2.x's default rule is
+# "* allow", which would include `execute` (a JavaScript runtime with fetch, i.e. web access). With "*" denied, 2.5.1
+# still offers `opencode_worktree_remove` (git worktrees only; the workspace is not a git repository).
+PERMISSIONS = {
+    "*": "deny", "read": "allow", "edit": "allow", "glob": "allow", "grep": "allow", "list": "allow",
+    "bash": "allow", "external_directory": "deny",
 }
+SHELL_TOOLS = ("bash", "shell")  # 1.x, 2.x
 
 TOOL_NOTE = (
     "Write your final solution into solution.ts. Keep the function signature `{sig}` unchanged and do not rename "
@@ -129,7 +134,7 @@ def summarize_events(path):
         typ = e.get("type")
         if typ == "tool_use" or part.get("type") == "tool":
             tools[part.get("tool", "?")] += 1
-            if part.get("tool") == "bash":
+            if part.get("tool") in SHELL_TOOLS:
                 bash_cmds.append(str((part.get("state") or {}).get("input", {}).get("command", ""))[:200])
         if typ == "step_finish" or part.get("type") == "step-finish":
             steps += 1
@@ -173,8 +178,8 @@ def main():
            "TCVA_TCHECK_LOG": str(job / "tcheck.jsonl"), "OPENCODE_DISABLE_AUTOUPDATE": "1"}
     events = job / "events.jsonl"
     prompt = task_prompt(inst)
-    cmd = ["opencode", "run", "--format", "json", "--print-logs", "--log-level", "WARN", "--dir", str(ws),
-           "-m", model, prompt]
+    cmd = ["opencode", "run", "--standalone", "--format", "json", "--print-logs", "--log-level", "warn",
+           "-m", model, prompt]  # cwd = ws (2.x has no --dir)
     t0 = time.time()
     fatal, stderr_tail = [], []
     with events.open("w") as ev:

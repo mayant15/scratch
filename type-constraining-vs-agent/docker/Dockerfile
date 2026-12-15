@@ -1,4 +1,4 @@
-# One image for every CPU-side step: step 0 (analysis), B (tsc retry loop via OpenRouter), C (OpenCode).
+# One image for every CPU-side step: step 0 (analysis), B (tsc retry loop against the vLLM server), C (OpenCode).
 # Build from type-constraining-vs-agent/:   docker build -f docker/Dockerfile -t tcva:latest .
 # Secrets are never baked in: pass them at run time with --env-file (see DEPENDENCIES.md).
 
@@ -11,7 +11,7 @@ FROM ${REGISTRY}python:3.11-slim-bookworm
 
 ARG ARTIFACT_REPO=https://github.com/eth-sri/type-constrained-code-generation.git
 ARG ARTIFACT_COMMIT=3486122b3e980006d0f848cde1ea3d424e19dd42
-ARG OPENCODE_VERSION=1.19.6
+ARG OPENCODE_VERSION=2.5.1
 # Chat templates for B (rendered locally). unsloth/gemma-2-27b-it is a public mirror of the gated google/gemma-2-27b-it
 # tokenizer; its rendered prompts match all 1,564 shipped Gemma 2 27B HumanEval draws byte for byte.
 ARG TOKENIZERS="Qwen/Qwen2.5-32B-Instruct unsloth/gemma-2-27b-it"
@@ -28,7 +28,7 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
  && node --version && npm --version
 
 # OpenCode CLI (Run C), pinned.
-RUN npm install -g "opencode-ai@${OPENCODE_VERSION}" && opencode --version
+RUN npm install -g "@opencode/cli@${OPENCODE_VERSION}" && opencode --version
 
 # Pinned tsc for the compile check, installed outside the project tree so tsc sees no @types.
 WORKDIR /opt/tsc

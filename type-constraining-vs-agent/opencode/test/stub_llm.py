@@ -34,6 +34,11 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         tools = [t["function"]["name"] for t in body.get("tools") or []]
+        # OpenCode 1.x: bash + write(filePath); 2.x: shell + write(path). Follow whatever the request offers.
+        shell = "shell" if "shell" in tools else "bash"
+        wprops = next((t["function"].get("parameters", {}).get("properties", {}) for t in body.get("tools") or []
+                       if t["function"]["name"] == "write"), {})
+        pkey = "path" if "path" in wprops else "filePath"
         msgs = body["messages"]
         n_results = sum(m["role"] == "tool" for m in msgs)
         last_tool = next((m for m in reversed(msgs) if m["role"] == "tool"), None)
@@ -44,11 +49,11 @@ class H(BaseHTTPRequestHandler):
         if not tools:
             delta, finish = {"role": "assistant", "content": "stub title"}, "stop"
         elif n_results == 0:
-            delta, finish = tool_call("write", {"filePath": "solution.ts", "content": BAD}, 0), "tool_calls"
+            delta, finish = tool_call("write", {pkey: "solution.ts", "content": BAD}, 0), "tool_calls"
         elif n_results == 1:
-            delta, finish = tool_call("bash", {"command": "tcheck", "description": "type-check"}, 1), "tool_calls"
+            delta, finish = tool_call(shell, {"command": "tcheck", "description": "type-check"}, 1), "tool_calls"
         elif n_results == 2:
-            delta, finish = tool_call("write", {"filePath": "solution.ts", "content": GOOD}, 2), "tool_calls"
+            delta, finish = tool_call("write", {pkey: "solution.ts", "content": GOOD}, 2), "tool_calls"
         else:
             delta, finish = {"role": "assistant", "content": "Done."}, "stop"
         self.send_response(200)

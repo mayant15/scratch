@@ -76,7 +76,7 @@ answers change the design:
 ### 2. Run C first: OpenCode (context only)
 - Pick a free model from the live OpenCode Zen list (`/zen/v1/models`); record id and date. Per-problem workspace: stub file with the
   signature, the problem's tests in a separate file for type-checking only, `tsconfig.json` matching the `tsc` flags above; web tools denied;
-  step and wall-clock caps. `opencode run --model … --format json --dir …` (verify flags with `opencode run --help`, docs differ between V1/V2).
+  step and wall-clock caps. `opencode run --standalone --model … --format json` in the workspace (OpenCode 2.x; was 1.x `--dir`, see NOTES).
 - Score the final file with our compile check; log events, tokens, `tsc` invocations. **K = 4 independent OpenCode sessions per problem**
   (fresh workspace each), so compile@1..4 can be computed for C. Pilot on 3 problems, then synth (159), translate and repair, as far as the
   free tier allows; report which families completed.

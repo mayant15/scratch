@@ -406,7 +406,24 @@ Still open:
   top_k 20, repetition penalty 1.05. The artifact samples from the plain softmax at T = 1. So the server runs with
   `--generation-config vllm` and B sends temperature 1, top_p 1, top_k −1, repetition penalty 1 explicitly. Without
   this, B's round 0 would not match the shipped unconstrained results (the validation gate).
-- **OpenCode Go:** 1.19.6 is the latest OpenCode release (npm, 2026-11-17). Its providers come from the models.dev
-  catalog at run time; `opencode-go` is listed only when `OPENCODE_API_KEY` is set (an earlier note here, that 1.19.6
-  lacks it, was wrong). The runner still declares the provider in `opencode.json` to pin the URL in the run's config.
+- **OpenCode Go:** providers come from the models.dev catalog at run time; `opencode-go` is listed only when
+  `OPENCODE_API_KEY` is set (an earlier note here, that OpenCode lacks it, was wrong). The runner still declares the provider in `opencode.json` to pin the URL in the run's config.
   A bad key returns "Invalid credential"; the runner treats it like a quota error (circuit breaker, no retries).
+
+## OpenCode 2.x, 2026-12-15
+
+- **Version (user):** we had pinned `opencode-ai` 1.19.6, the latest of the 1.x package; 2.x ships as a different npm
+  package, `@opencode/cli` (2.0.0 on 2026-09-11, 2.5.1 on 2026-12-09). Now pinned to 2.5.1.
+- **What changed for the runner** (all checked with 2.5.1 in the image):
+  - no `--dir`: run in the workspace; `--standalone` gives each session a private server instead of the shared
+    background service; `--log-level` is lowercase;
+  - tools: `bash` is now `shell` (with a `background` option), `write`/`edit`/`read` take `path` (was `filePath`),
+    and there is a new `execute` tool: JavaScript with `fetch`, i.e. web access that the `webfetch` deny does not
+    cover. Its default rule is `* allow`, so the runner now denies `*` first and allows only read/edit/glob/grep/
+    list/shell. With that, 2.5.1 still offers `opencode_worktree_remove` (git worktrees; harmless here, the workspace
+    is no git repository; denying it by name had no effect);
+  - config: `permission` and `provider` are deprecated in favour of `permissions` (ordered rule list) and
+    `providers`, but still translated (`opencode debug agents` shows bash -> shell, steps 30 honoured);
+  - `--format json` events are unchanged (`step_start`, `tool_use`, `step_finish` with tokens, `text`).
+- **Tests on 2.5.1:** stub pipeline (synth and repair: write, `tcheck`, write; tokens and steps parsed), vllm backend
+  against the stub (model and key sent), Go with a bad key ("Invalid credential", exit 75, `STOP` written).

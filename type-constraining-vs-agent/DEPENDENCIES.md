@@ -24,7 +24,7 @@ Nothing else goes on the host: no Python, Node, `tsc`, torch, CUDA or Rust. Day-
 | Node.js | 20.16.0 | `tsc`, OpenCode | same as the artifact's `setup_env.sh` |
 | TypeScript (`tsc`) | 5.7.2, at `/opt/tsc`, on `PATH` | compile check (all arms) | artifact asks for `^5.7.2`. Flags: `--lib es2024 --target es2024 --strict` |
 | `@types/node` | **not installed** | — | parity check: `tsc` alone agrees with all shipped verdicts (922/922 syntax errors, 200/200 compiling, 200/200 type errors) |
-| OpenCode CLI (`opencode-ai`) | 1.19.6 (latest on npm, 2026-11-17) | C | `opencode run -m provider/model --format json --dir …` confirmed in `--help` |
+| OpenCode CLI (`@opencode/cli`, the 2.x line) | 2.5.1 (latest, 2026-12-09) | C | `opencode run --standalone -m provider/model --format json`, run in the workspace (2.x has no `--dir`) |
 | Python packages | exact pins in `docker/requirements.lock` (top level in `docker/requirements.txt`) | B, analysis | transformers 5.27.1 + jinja2 (tokenizer and chat template only), datasets 3.6.0, huggingface_hub, openai (OpenRouter client), attrs (artifact `util.py`), fire, tqdm |
 | Tokenizers: Qwen2.5-32B-Instruct, Gemma 2 27B (public mirror `unsloth/gemma-2-27b-it`) | baked in `HF_HOME=/opt/hf` | B (local chat template) | `HF_HUB_OFFLINE=1`: no Hugging Face at run time. Mirror verified: prompts match all 1,564 shipped Gemma 2 27B draws byte for byte |
 | HumanEval-TS (MultiPL-E `humaneval-ts`, test) | `/opt/data/humaneval-ts.jsonl`, 159 problems | B, C | names and prompts identical to the shipped results (159/159) |
@@ -74,7 +74,7 @@ docker run --rm --env-file ~/.config/tcva/secrets.env -v "$PWD/runs:/work/runs" 
 
 ## Verified (2026-12-15, in the image, `--network none`)
 
-- Node v20.16.0, npm 10.8.1, `tsc` 5.7.2, `opencode` 1.19.6.
+- Node v20.16.0, npm 10.8.1, `tsc` 5.7.2, `opencode` 2.5.1.
 - `analysis/compile_at_k.py parity` with the image's `tsc`: 922/922, 30/30, 30/30 agree.
 - `analysis/compile_at_k.py report` runs on `/opt/artifact/.../results_paper`.
 - Qwen chat template renders offline; artifact `experiments.main.util` imports.
