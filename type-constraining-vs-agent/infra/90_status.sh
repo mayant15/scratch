@@ -10,6 +10,7 @@ status() { rbash "$1" "$EXP" <<'EOS'
 d="$RROOT/runs/$1"
 [[ -d "$d" ]] || { echo "not dispatched here"; exit 0; }
 state=idle
+[[ -f "$d/out/STOP" ]] && echo "STOPPED (circuit breaker): $(cat "$d/out/STOP")"
 if [[ -f "$d/worker.pid" ]] && kill -0 "$(cat "$d/worker.pid")" 2>/dev/null; then state=running; fi
 shard=$(wc -l <"$d/shard.tsv" 2>/dev/null || echo 0)
 done_shard=0

@@ -19,6 +19,7 @@ run_one() {
   local jid fam key seed attempt rc=0 name log
   IFS=$'\t' read -r jid fam key seed <<<"$1"
   [[ -f "$D/done/$jid" ]] && return 0
+  [[ -f "$D/out/STOP" ]] && return 0   # circuit breaker (e.g. API quota exhausted): leave the job pending
   rm -f "$D/failed/$jid"
   name="tcva-$EXP-$jid"
   local -a secrets=() envs=() kv
@@ -41,6 +42,7 @@ run_one() {
       "$IMAGE" timeout "$JOB_TIMEOUT" $RUNNER \
       --job-id "$jid" --family "$fam" --key "$key" --seed "$seed" --out "/work/out/$jid.json" \
       >"$log" 2>&1 || rc=$?
+    if [[ -f "$D/out/STOP" ]]; then return 0; fi
     if [[ $rc == 0 && -s "$D/out/$jid.json" ]]; then
       touch "$D/done/$jid"
       return 0

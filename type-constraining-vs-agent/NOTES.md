@@ -29,7 +29,9 @@ Tick items with the date and a pointer to results or commits. Design: `PLAN.md`.
   two fake hosts, with retries, stop/resume, dead-host re-sharding and dedup; smoke runner: 344/344 shipped verdicts
   reproduced (2026-12-15)
 - [ ] 1b. On the real VMs: `00_probe.sh`, `10_setup.sh`, smoke experiment (2,440 jobs, all `agree`) — needs the user
-- [ ] 2. C (OpenCode): free model chosen and recorded; 3-problem pilot; synth; translate; repair
+- [x] 2a. C runner written (`opencode/run_opencode.py`, `tcheck`, `common/tasks.py`, `analysis/runs_report.py`); tested
+  with a stub LLM end to end (64 jobs) and the quota circuit breaker against the real free tier (2026-12-15)
+- [ ] 2b. C on the VMs: `c_stub`, `c_pilot` (108 sessions), re-estimate, `c` (2,440 sessions) — see `RUNBOOK.md`
 - [ ] 3. B (`tsc` loop, OpenRouter): model/endpoint/provider verified; stub-LLM local test; validation gate; 10-problem pilot; synth; translate; repair
 - [ ] Results: compile@k tables (A where available, B, C), cost distributions, A outcome classes
 
@@ -301,6 +303,24 @@ Full tables: `analysis/results/step0_report.md` (regenerate with `python3 analys
 - **Rust pre-check parity:** with `tsc` 5.7.2 alone and no `@types/node`, 922/922 shipped "SyntaxError" programs are
   rejected, 200/200 sampled compiling programs accepted, 200/200 sampled `tsc`-error programs rejected. Dropping the
   pre-check for B and C does not change verdicts.
+
+## Step 2 notes: run C (OpenCode), 2026-12-15
+
+- **Model**: OpenCode 1.19.6 with no model configured uses `opencode/big-pickle` (Zen's own free model, released
+  2025-10); that is "the default free model" the plan asks for. Zen lists ~60 other free models (Dec 2026).
+- **Free tier**: from this cloud container the very first call returned "Free usage limit reached" (shared egress IP,
+  probably). OpenCode then retries silently and hangs, so the runner watches its log and aborts with a retry exit
+  code; quota errors also trip a per-VM circuit breaker (`STOP`), leaving jobs pending. Whether the VMs' own IPs get
+  enough free quota for 2,440 sessions is unknown: the pilot decides. Fallbacks need the user: an OpenCode Go
+  subscription, or another provider through OpenCode (e.g. OpenRouter with a key), which changes the model.
+- **Setup per session**: workspace = `solution.ts` only (synth: problem comment + signature; translate: signature,
+  Python source in the prompt; repair: the dataset's failing program, error in the prompt with paths renamed to
+  `solution.ts`). `tcheck` = the grading check (program + hidden harness, `tsc --strict`). Denied: webfetch,
+  websearch, task (subagents), question, skill, files outside the workspace; LSP and formatters off. Max 30 steps,
+  600 s. Graded on the final `solution.ts` as is (no `cutoff`).
+- **Cost of A vs. sampling** (shipped `time_taken`, HumanEval, all families, K = 4): constrained decoding takes 24-68 s
+  per draw vs. 6.5-26 s unconstrained, i.e. 3.4x (Qwen2.5-32B) to 10x (Gemma 2B) the wall-clock; 17-46 GPU-h per
+  model for a full run. Relevant for the trade-off: B's extra calls must be weighed against this, not against zero.
 
 ## Synthesis: the paper's trade-offs (from our discussion)
 

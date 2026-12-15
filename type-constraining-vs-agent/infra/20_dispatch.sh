@@ -67,6 +67,7 @@ start() {
   rsync -a -e "ssh $TCVA_SSH_OPTS" "$shard" "$h:$(rroot "$h")/runs/$EXP/shard.tsv"
   rbash "$h" "$EXP" <<'EOF'
 cd "$RROOT"
+if [[ -f "runs/$1/out/STOP" ]]; then echo "clearing STOP: $(cat "runs/$1/out/STOP")"; rm -f "runs/$1/out/STOP"; fi
 nohup setsid bash repo/infra/worker.sh run "$1" >>"runs/$1/worker.out" 2>&1 </dev/null &
 sleep 1
 echo "started: $(wc -l <"runs/$1/shard.tsv") jobs, pid $(cat "runs/$1/worker.pid" 2>/dev/null || echo '?')"
