@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "description": "Pinned TypeScript compiler for the compile check. The artifact asks for ^5.7.2; @types/node is deliberately absent (parity check: tsc alone matches all shipped verdicts).",
+  "devDependencies": {
+    "typescript": "5.7.2"
+  }
+}

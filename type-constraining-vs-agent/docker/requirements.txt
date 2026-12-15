@@ -1,0 +1,10 @@
+# Python deps for analysis (step 0), the tsc retry loop (B) and OpenCode scoring (C).
+# No torch/CUDA/Rust: constrained decoding (A) is not re-run on these CPU VMs.
+transformers>=4.46,<6   # tokenizer + chat template only (Qwen2.5-32B-Instruct)
+jinja2>=3.1             # needed by apply_chat_template
+huggingface_hub>=0.26
+datasets>=2.20,<4       # MultiPL-E humaneval-ts
+openai>=1.50            # OpenRouter is OpenAI-compatible (completions endpoint)
+attrs                   # artifact util.py: `from attr import dataclass`
+fire
+tqdm

@@ -1,0 +1,6 @@
+node_modules
+**/__pycache__
+analysis/results
+runs
+*.env
+.env*

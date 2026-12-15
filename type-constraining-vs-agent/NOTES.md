@@ -21,7 +21,10 @@ type-constraining runs a *subset* of TypeScript, other features are "emulated" (
 Tick items with the date and a pointer to results or commits. Design: `PLAN.md`.
 
 - [x] PLAN.md and NOTES.md updated with the CPU/API design (2026-12-15)
-- [ ] 0. `analysis/compile_at_k.py` on shipped data; Table 2 HumanEval counts reproduced; Rust-pre-check parity check
+- [x] 0. `analysis/compile_at_k.py` on shipped data; Table 2 HumanEval counts reproduced (18/18 rows); Rust-pre-check
+  parity check passed (2026-12-15; `analysis/results/step0_report.md`, findings in "Step 0 results" below)
+- [x] Environment: Docker image with all CPU-side dependencies, built and smoke-tested (2026-12-15; `DEPENDENCIES.md`,
+  `docker/`)
 - [ ] 1. Infra scripts written; `shellcheck` clean; probe + setup on one VM; then all ten
 - [ ] 2. C (OpenCode): free model chosen and recorded; 3-problem pilot; synth; translate; repair
 - [ ] 3. B (`tsc` loop, OpenRouter): model/endpoint/provider verified; stub-LLM local test; validation gate; 10-problem pilot; synth; translate; repair
@@ -255,8 +258,9 @@ still fail `tsc`. Among runs that did not end normally, 83% (synth), 98% (transl
 2. **The harness stops without the automaton accepting.** `update_prefix_prompt` (`sampling.py:57`) ends constraining
    when the substring "```" appears anywhere, including inside a regex or string literal (a valid prefix), and returns
    `eos=True` (`sampling.py:339-341`). `extract_code` then truncates the program. Example: CodeLlama, seed 1,
-   HumanEval_81 (`…[/INST].  ```` inside a regex literal). 51 synth cases end in "SyntaxError: Abort compilation";
-   inferred from code and one trace, not checked case by case.
+   HumanEval_81 (`…[/INST].  ```` inside a regex literal). On HumanEval (step 0), 26 terminated constrained runs end in
+   "SyntaxError: Abort compilation" (10 synth, 8 translate, 8 repair); 24 of them end with "```" and 9 have unclosed
+   braces (heuristic). (An earlier "51 synth" figure here wrongly included MBPP.)
 3. **Non-termination.** Generation hits `max_tokens` (1000) or the 300 s timeout (`crashed == ''`, probably the timeout).
    Mechanism behind Fig. 9: the model writes an invalid member access (`l[i].sort` on a `number`), the mask leaves
    `.toString`, and the expression is now a `string` where a `number` is required (`r.push(…)` with `r: number[]`).
@@ -266,6 +270,34 @@ still fail `tsc`. Among runs that did not end normally, 83% (synth), 98% (transl
    with p ~ 1e-5 to 1e-6 just before the degeneration, after which the model repeats itself (cf. Holtzman et al.,
    *The Curious Case of Neural Text Degeneration*, ICLR 2020). A `T => T` cycle is necessary for non-termination but
    not sufficient: it also needs the model to prefer the cycle over the exits.
+
+## Step 0 results (shipped data, HumanEval only, 2026-12-15)
+
+Full tables: `analysis/results/step0_report.md` (regenerate with `python3 analysis/compile_at_k.py report`).
+
+- **Table 2 reproduces exactly** (all 6 models × synth/translate/repair, Vanilla and Types columns).
+- **The §5.1 emulation hides a regression for strong models.** The Types column keeps the unconstrained sample when it
+  compiles. Raw constrained compile@1 (constrained sample alone) is *below* unconstrained for Qwen2.5-32B synth
+  (94.5 vs 97.3) and translate (94.5 vs 96.2), and DeepSeek-Coder-33B translate (94.8 vs 97.2). For Gemma 2B it is
+  far above. So constraining alone is not a free win once the model rarely makes type errors.
+- **compile@4** (seeds 0-3), unconstrained vs. constrained: Gemma 2B synth 98.1 vs 99.4, translate 90.6 vs 96.2;
+  Qwen2.5-32B synth 99.4 vs 98.7, translate 99.4 vs 97.5. For the weak model constraining still helps at k = 4; for
+  the strong model plain resampling is *better* at every k (non-termination costs more than the type errors it
+  removes). Repair has seed 0 only (@1 only).
+- **Outcome classes of constrained runs** (synth, 3816 runs): 92.5% terminate and compile, 0.6% terminate with a `tsc`
+  type error, 0.3% terminate with a syntax error (fence stop), 1.8% hit max_tokens, 4.8% hit the 300 s timeout,
+  0.1% crash. Repair is worse: 3.0% type error, 5.7% max_tokens, 13.9% timeout. **Non-termination dominates the
+  remaining failures, not type errors.**
+- **Two non-termination shapes.** Timeouts are "runaway" (long degenerate text, Fig. 9). "Stuck" max_tokens runs have
+  very short text but ~950 resamples and end mid-identifier (`result.push(fal`, `if (isNa`); almost all Qwen
+  (11 synth, 3 translate, 12 repair; plus 2 DeepSeek-Coder). Hypothesis (unverified): Qwen tokens that decode to
+  empty strings or dead-end prefixes let the decoder spin without progress.
+- **`tsc` codes**, constrained terminated failures: TS2352 46, TS2454 17, TS2769 15, TS2322 12, TS2367 12, TS2845 7.
+  Unconstrained failures: TS2322 229, TS7053 207, syntax 147, TS2304 137. Constraining removes the common errors;
+  what is left is outside the type model.
+- **Rust pre-check parity:** with `tsc` 5.7.2 alone and no `@types/node`, 922/922 shipped "SyntaxError" programs are
+  rejected, 200/200 sampled compiling programs accepted, 200/200 sampled `tsc`-error programs rejected. Dropping the
+  pre-check for B and C does not change verdicts.
 
 ## Synthesis: the paper's trade-offs (from our discussion)
 

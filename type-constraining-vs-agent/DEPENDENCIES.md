@@ -1,0 +1,82 @@
+# Environment dependencies (svivum-1..10)
+
+All experiment dependencies live in one Docker image, `tcva` (built from `docker/Dockerfile`).
+The VMs need only Docker. Built and smoke-tested on 2026-12-15 (see "Verified" below).
+
+## On each VM (host)
+
+| Need | Why |
+|---|---|
+| Docker Engine ≥ 24 with BuildKit (default since 23) | build/run the image; the Dockerfile uses a heredoc `RUN` |
+| ~3 GB free disk per image copy (image: 2.7 GB on disk, 690 MB compressed) | Python + Node + OpenCode + tokenizer + artifact |
+| Outbound HTTPS **at run time**: `openrouter.ai` (B), `opencode.ai` (C, Zen free models) | the only network the experiments use |
+| Outbound HTTPS **at build time only**: Docker Hub (or `mirror.gcr.io`), `deb.debian.org`, `registry.npmjs.org`, `pypi.org`/`files.pythonhosted.org`, `github.com`, `huggingface.co` | not needed on VMs that `docker load` a prebuilt image |
+| `ssh` from your workstation to every VM | dispatch (step 1 infra scripts) |
+
+Nothing else goes on the host: no Python, Node, `tsc`, torch, CUDA or Rust.
+
+## Inside the image
+
+| Component | Version | Used by | Notes |
+|---|---|---|---|
+| Debian bookworm (python:3.11-slim-bookworm) | Python 3.11 | all | artifact requires `python ^3.11` |
+| Node.js | 20.16.0 | `tsc`, OpenCode | same as the artifact's `setup_env.sh` |
+| TypeScript (`tsc`) | 5.7.2, at `/opt/tsc`, on `PATH` | compile check (all arms) | artifact asks for `^5.7.2`. Flags: `--lib es2024 --target es2024 --strict` |
+| `@types/node` | **not installed** | — | parity check: `tsc` alone agrees with all shipped verdicts (922/922 syntax errors, 200/200 compiling, 200/200 type errors) |
+| OpenCode CLI (`opencode-ai`) | 1.19.6 | C | `opencode run -m provider/model --format json --dir …` confirmed in `--help` |
+| Python packages | exact pins in `docker/requirements.lock` (top level in `docker/requirements.txt`) | B, analysis | transformers 5.27.1 + jinja2 (tokenizer and chat template only), datasets 3.6.0, huggingface_hub, openai (OpenRouter client), attrs (artifact `util.py`), fire, tqdm |
+| Qwen2.5-32B-Instruct tokenizer | baked in `HF_HOME=/opt/hf` | B (local chat template) | `HF_HUB_OFFLINE=1`: no Hugging Face at run time |
+| HumanEval-TS (MultiPL-E `humaneval-ts`, test) | `/opt/data/humaneval-ts.jsonl`, 159 problems | B, C | names and prompts identical to the shipped results (159/159) |
+| Artifact repo | commit `3486122b3e98…`, `/opt/artifact` (`$ARTIFACT_DIR`) | all | prompts, `util.py`, `results_paper/`, repair + translation datasets; read-only |
+| git, jq, curl, ripgrep, tini | Debian | OpenCode tools, scripts | |
+
+Deliberately **absent**: torch, CUDA, flash-attn, accelerate, Rust/`ts_parser`. These are needed only to re-run A,
+which is postponed. The Rust syntax pre-check is dropped (see the parity result above).
+Without torch, `transformers` prints "PyTorch was not found": harmless.
+
+The container runs as the unprivileged user `runner` (uid 1000), because OpenCode sessions execute shell commands.
+
+## Build once, copy to all VMs
+
+Build on one VM, then copy the identical image to the others. This gives the same bits everywhere and keeps
+Docker Hub and Hugging Face out of the run.
+
+```bash
+cd type-constraining-vs-agent && docker build -f docker/Dockerfile -t tcva:latest .
+```
+
+If Docker Hub answers `429 Too Many Requests`, use the mirror:
+
+```bash
+docker build --build-arg REGISTRY=mirror.gcr.io/library/ -f docker/Dockerfile -t tcva:latest .
+```
+
+```bash
+for i in $(seq 2 10); do docker save tcva:latest | gzip -1 | ssh "svivum-$i" 'gunzip | docker load'; done
+```
+
+```bash
+for i in $(seq 1 10); do ssh "svivum-$i" 'docker run --rm --network none tcva:latest tsc --version'; done
+```
+
+## Secrets (never in the image, the repo or the command line)
+
+On each VM, create a file readable only by you, for example `~/.config/tcva/secrets.env` (`chmod 600`), containing
+`OPENROUTER_API_KEY=…` (and an OpenCode Zen key if the free tier requires one). Pass it at run time:
+
+```bash
+docker run --rm --env-file ~/.config/tcva/secrets.env -v "$PWD/runs:/work/runs" tcva:latest <command>
+```
+
+`.dockerignore` excludes `*.env` and `.env*` so a key file in the build context never ends up in a layer.
+
+## Verified (2026-12-15, in the image, `--network none`)
+
+- Node v20.16.0, npm 10.8.1, `tsc` 5.7.2, `opencode` 1.19.6.
+- `analysis/compile_at_k.py parity` with the image's `tsc`: 922/922, 30/30, 30/30 agree.
+- `analysis/compile_at_k.py report` runs on `/opt/artifact/.../results_paper`.
+- Qwen chat template renders offline; artifact `experiments.main.util` imports.
+- `pip freeze` in the image is identical to `docker/requirements.lock`.
+
+Not verified yet: OpenRouter and OpenCode Zen reachability from the VMs (step 1 `00_probe.sh`), and OpenCode
+writing its state as uid 1000 inside a real session (C pilot).
