@@ -16,6 +16,19 @@ type-constraining runs a *subset* of TypeScript, other features are "emulated" (
 
 ---
 
+## Progress checklist
+
+Tick items with the date and a pointer to results or commits. Design: `PLAN.md`.
+
+- [x] PLAN.md and NOTES.md updated with the CPU/API design (2026-12-15)
+- [ ] 0. `analysis/compile_at_k.py` on shipped data; Table 2 HumanEval counts reproduced; Rust-pre-check parity check
+- [ ] 1. Infra scripts written; `shellcheck` clean; probe + setup on one VM; then all ten
+- [ ] 2. C (OpenCode): free model chosen and recorded; 3-problem pilot; synth; translate; repair
+- [ ] 3. B (`tsc` loop, OpenRouter): model/endpoint/provider verified; stub-LLM local test; validation gate; 10-problem pilot; synth; translate; repair
+- [ ] Results: compile@k tables (A where available, B, C), cost distributions, A outcome classes
+
+---
+
 ## Task 1: Check the implementation of Algorithm 1
 
 **Status:** code review done (by reading); nothing executed yet (no torch/GPU in this container).
@@ -205,7 +218,7 @@ Refinement types make CE_L harder, not just slower:
 - Benefit side also grows: p can approach 0 for strong specs, making end-check resampling exponentially
   expensive, and an agent gets SMT counterexamples as feedback. So the trade-off is not monotone in CE_L cost.
 
-### Candidate Task 2 (not started)
+### Candidate Task 2 (superseded: now step 0 of `PLAN.md`)
 - Compute vanilla compile@k (k <= 4) from the paper's raw HumanEval results (4 seeds per problem). Check
   whether results are in the repo or only on Zenodo (paper's artifact).
 - Compare compile rate and pass@1 among compiling samples: end-rejection vs per-token constraining vs agent
@@ -222,11 +235,74 @@ Refinement types make CE_L harder, not just slower:
 - **TODO (later):** read it, and look at how they implement a "complete" constrainer (as opposed to the
   sound-but-incomplete TypeScript subset in the reference implementation).
 
+## Decision: Run A (re-running the artifact) postponed
+
+The VMs (`svivum-1..10`) have no GPUs (8 cores / 32 GB RAM). Constrained decoding needs full next-token logits:
+commercial APIs don't return them, hosted open-weight APIs are inconsistent about `top_logprobs` / `logit_bias`, and
+CPU inference is too slow (this code also disables the KV cache for Gemma 2). For now A's numbers come from the
+shipped constrained results (`experiments/main/results_paper/*_c.jsonl`). Options to revisit: a rented 80 GB GPU, a
+CPU-only small model, or a provider with verified `top_logprobs` / `logit_bias`.
+
+## Findings: why constrained decoding still fails `tsc` (shipped results, read-only analysis)
+
+Among constrained runs that ended normally (`eos` true, no crash), 2.2% (synth), 2.5% (translate) and 9.4% (repair)
+still fail `tsc`. Among runs that did not end normally, 83% (synth), 98% (translate) and 87% (repair) fail.
+
+1. **The type model is not `tsc --strict`.** The artifact compiles with `tsc --lib es2024 --target es2024 --strict`; the
+   engine covers a TypeScript subset. Errors seen in terminated runs: TS2454 (used before assigned), TS7005/TS7034
+   (implicit `any`), TS2367 (literal types with no overlap), TS2352 (`as` conversion), TS2769 (no overload matches).
+   The automaton is sound with respect to its own rules; `tsc` checks more.
+2. **The harness stops without the automaton accepting.** `update_prefix_prompt` (`sampling.py:57`) ends constraining
+   when the substring "```" appears anywhere, including inside a regex or string literal (a valid prefix), and returns
+   `eos=True` (`sampling.py:339-341`). `extract_code` then truncates the program. Example: CodeLlama, seed 1,
+   HumanEval_81 (`…[/INST].  ```` inside a regex literal). 51 synth cases end in "SyntaxError: Abort compilation";
+   inferred from code and one trace, not checked case by case.
+3. **Non-termination.** Generation hits `max_tokens` (1000) or the 300 s timeout (`crashed == ''`, probably the timeout).
+   Mechanism behind Fig. 9: the model writes an invalid member access (`l[i].sort` on a `number`), the mask leaves
+   `.toString`, and the expression is now a `string` where a `number` is required (`r.push(…)` with `r: number[]`).
+   Closing `)` is invalid there, while `string => string` suffixes (`.slice`, `.split('').reverse().join('')`, `+ …`)
+   stay valid indefinitely; the way back to `number` (e.g. `.length`) is a specific, unlikely path. The paper's own
+   type-search graph (Fig. 3) has such a cycle (`string` self-loop via `+`). The `resamples` log shows forced tokens
+   with p ~ 1e-5 to 1e-6 just before the degeneration, after which the model repeats itself (cf. Holtzman et al.,
+   *The Curious Case of Neural Text Degeneration*, ICLR 2020). A `T => T` cycle is necessary for non-termination but
+   not sufficient: it also needs the model to prefer the cycle over the exits.
+
+## Synthesis: the paper's trade-offs (from our discussion)
+
+**Strengths**
+- Sound per-prefix guarantee with respect to its type model: on termination the program is well-typed in that model.
+- More than halves compile errors across 2B-34B models (Table 2: -75.3% HumanEval, -52.1% MBPP for synth/translate).
+- No extra LLM calls; cheap in the common case (99.4% of steps need one check, Fig. 8).
+- Helps small models most, where self-repair is weak (Gemma 2 2B repairs 33.5% of HumanEval failures unaided).
+- Composes with a repair loop (the paper's repair task gains 37% relative pass@1).
+
+**Weaknesses**
+- Needs full next-token logits: no closed APIs, no frontier models.
+- Covers a TypeScript subset; its type model differs from `tsc --strict` (full coverage is emulated in reporting, §5.1).
+- The guarantee holds only on termination, and the constraint itself can cause non-termination (above).
+- Local renormalization can distort the sequence distribution (cf. Park et al., *Grammar-Aligned Decoding*, NeurIPS
+  2024; not checked here); compile success need not mean useful code.
+- Modest functional gains (pass@1 +3.5% synth, +5.0% translate, relative).
+- Prototype overhead: +39-52% median wall-clock, Python parser, full-prefix decode per candidate, Gemma 2 without KV cache.
+- Harness quirks: semicolon injection after 5 newlines, "```" substring stop, suspected EOS-after-rejection bug.
+- Engineering cost per language (a completion engine per type system).
+
+**Evaluation gaps**
+- No agent or `tsc`-loop baseline; models up to 34B only; compile errors already rare for strong models.
+
+**Trade-off model**
+- Constraining pays off when per-token check cost x (1 + r) < (1/p - 1) x per-token LLM cost (p = unconstrained
+  success rate, r = extra checks per token from rejections).
+- Richer type systems (e.g. refinement types with SMT) raise both the check cost and the benefit; checking at coarser
+  granularity (statement boundaries) is a middle ground.
+
 ## Open questions
 
-- Compute budget for the comparison: tokens, wall-clock, or LLM calls? (Is wall-clock a metric we care about at all, given the unoptimized implementation?)
-- Available compute: local GPU, cluster or cloud? Decides whether 27B-34B models are feasible or we stay at 2B-9B.
-- Which open-weight models? (Constraint needs logits; the agent could use the same model.)
-- Hybrid arm: constraint inside an outer repair loop?
-- Compare on compile rate, or pass@1 among compiling samples? Pure resampling or an agent that sees compiler errors?
+Resolved (see `PLAN.md`): metric is compile@K with K = 4; budget is reported as LLM calls (median and p95), not matched;
+no GPUs, so A uses shipped results and B uses Qwen2.5-32B-Instruct via OpenRouter; HumanEval only; tests not run.
+
+Still open:
+- Hybrid arm: constraint inside an outer repair loop (needs logits, so after A can run).
 - Intermediate granularity (check at statement boundaries) as an extra arm?
+- OpenRouter: Qwen2.5-32B-Instruct on the completions endpoint, provider pinning, budget cap.
+- OpenCode free-tier rate limits and data terms.

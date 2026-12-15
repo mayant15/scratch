@@ -1,145 +1,131 @@
-# Plan: setup + execution scripts for the three runs
+# Plan: constrained decoding vs. `tsc` retry loop (compile@K), HumanEval only
 
-Status: **plan only, nothing written yet.** Items marked **[ASK]** need your answer before scripting.
-Scripts cannot be tested against your VMs from this container (no GPU, no access to `svivum-*`).
-What I can test here: manifest generation, shell linting, the artifact's parser tests, and the
-`tsc` compile/test harness for the loop arm.
+Status: approved design, Dec 2026. Supersedes the earlier GPU-based plan (see git history).
+Progress is tracked in the checklist at the top of `NOTES.md`.
 
-## Three runs
+## Context
 
-| | What | Role | Needs GPU | Needs logits |
-|---|---|---|---|---|
-| A | Re-run the paper's artifact (constrained vs. unconstrained; synth, translate, repair) | Validate against the paper's numbers | yes | yes (HF transformers) |
-| B | Simple loop: generate, run `tsc`, feed errors back, regenerate, up to K rounds | Main comparison for our question | yes (serving) | no |
-| C | OpenCode with `tsc` access, same models | Context only, not head-to-head | yes (serving) | no |
+We want to know whether per-token type-constrained decoding (Mündler et al., *Type-Constrained Code Generation with Language
+Models*, PLDI 2025, Algorithm 1) beats letting the model retry against `tsc`. The previous `PLAN.md` assumed GPU VMs. The user's
+answers change the design:
 
-## Facts about the artifact that drive the design
+- `svivum-1..10`: **no GPUs**, 8 cores / 32 GB RAM each.
+- **Run A (re-running the artifact) is postponed.** Constrained decoding needs full next-token logits. Commercial APIs don't
+  return them, hosted open-weight APIs are inconsistent on `top_logprobs`/`logit_bias`, and CPU inference is too slow. A's numbers
+  come from the **shipped constrained results** in the artifact (`results_paper/*_c.jsonl`).
+- **Benchmark: HumanEval-TS only** (MultiPL-E `humaneval-ts`, 159 problems). No MBPP.
+- **Run C** (OpenCode, free model, context only) runs **first**; **Run B** (`tsc` retry loop) uses **OpenRouter** with
+  **Qwen2.5-32B-Instruct** (a paper model, so shipped results exist for it).
+- **Metric: compile@K only** (tests are not run).
 
-- Repo pinned at `3486122b3e980006d0f848cde1ea3d424e19dd42`. It ships the paper's raw results:
-  `experiments/main/results_paper/` (144 `.jsonl` files, 140 MB). **This lets us compute vanilla compile@k
-  (Task 2 in `NOTES.md`) with no GPU at all, so it can be done first.**
-- The job matrix is 144 jobs. Synth + translate: 6 models x 2 tasks x 2 (constrained/not) x (HumanEval 4
-  seeds + MBPP 1 seed) = 120. Repair: 6 models x 2 subsets x 2 = 24. This matches the 144 files.
-- Its scheduler (`run_experiments_syn_tran.py`) is **single-node**: it calls `nvidia-smi` locally and uses
-  `CUDA_VISIBLE_DEVICES`. We cannot use it across 10 VMs. We instead generate the same job list and call
-  `inference_multiple.py` directly with the CLI arguments that the scheduler prints (see the README).
-- One job = one (model, subset, seed, task, constrained) writing one `.jsonl`. The README says runs resume from
-  the last completed instance. **Verify this in `inference_multiple.py`** before relying on it.
-- GPU memory per job (scheduler's own formula, 2 bytes/param x 1.15 overhead): Gemma 2B ~5 GB, 9B ~21 GB,
-  27B ~62 GB, Qwen2.5-32B ~74 GB, DeepSeek-Coder-33B ~76 GB, CodeLlama-34B ~78 GB. The model is moved
-  with `.to(device)` (`sampling.py:185`), so each job needs **a single GPU**. The 27B-34B models therefore
-  need an 80 GB-class card.
-- README estimate: ~4 h per Gemma-2B MBPP job on one GPU. Larger models will take longer. I have no
-  measurement for them.
-- Setup (`setup_env.sh`): conda Python 3.11, torch (CUDA 12.4), `flash-attn==2.7.3` (source build),
-  HF login, Node 20.16.0 + global `typescript` (**unpinned**), Rust-built `ts_parser`. `pyproject.toml` pulls
-  `transformers` from a **git revision** (`4286586`), so the VMs need GitHub access or we vendor a wheel.
-- `sampling.py` does not appear to use flash-attn explicitly. **Verify with grep**, and skip it if
-  unused, because it is the most fragile install step.
+## Design decisions (agreed)
 
-## Proposed layout (under `type-constraining-vs-agent/`)
+- **A** = one Algorithm 1 sample per draw, no history. **B** = up to R+1 completions with `tsc` feedback; returns the first
+  compiling program, else the last attempt. Both sit inside the same outer compile@K loop of K independent draws.
+- One shared `build_prompt(inst, program=None, error=None)`: A never passes `program`/`error`; B does from round 1. For the repair
+  family, the instance's failing program and `compiler_output` are dataset inputs, not run-time history.
+- Prompt = the artifact's format: system prompt (+ Qwen-only "Do not include test cases in the code."), user turn from the problem's
+  `//` comments, chat template applied locally, then prefill ```` ```typescript\n ```` + signature line
+  (`format_prompt_to_question`, `inference_multiple.py:81-90, 259-263`). Repair turns use `inference_multiple_repair.py`'s wording
+  ("Compiling this code produced an error:\n…\n\nWrite the program again, and make sure to fix the error this time.", previous
+  attempt line-numbered after `cutoff`).
+- **Compile check**: program + the problem's `tests` appended (`inference_multiple.py:287-290`, so tests are type-checked but never run),
+  `tsc --lib es2024 --target es2024 --strict`, pinned `typescript` version. Compiles iff `tsc` reports no errors.
+  **No Rust syntax pre-check** for B/C (the artifact uses it to classify syntax vs. type errors; `tsc` reports syntax errors itself).
+  One-off parity check: `tsc` alone must also reject every shipped program the artifact marked "SyntaxError: Abort compilation".
+- **compile@K and budget**: compile@K is deployable (`tsc` is available at inference time), not an oracle. Arms: unconstrained
+  resampling (shipped `_nc`), constrained resampling (shipped `_c`), B(R) feedback loop (new). The shipped data has n = 4 samples per
+  HumanEval problem (seeds 0-3, temperature 1). compile@k for k ≤ 4 uses 1 − C(n−c,k)/C(n,k) (c = samples that compile; Chen et al. 2021's
+  unbiased estimator with "compiles" in place of "passes"). Report B's cost per draw as **median and 95th percentile** of LLM calls,
+  input tokens, output tokens and wall-clock; for calls (values 1..R+1) also the full histogram.
+  **UPDATE (user): no strict like-for-like budget matching. R = 2, K = 4 for every arm and every family (synth, translate, repair)**
+  (seeds 0-3). B makes up to 12 calls per problem vs. A's 4; report compile@k (k = 1..4) per arm and B's cost distribution, without a
+  same-calls comparison. Per-round logs give B(R = 0, 1, 2); B(R=0) doubles as the validation gate.
+  Data limitation (not a design choice): the shipped repair results exist only for seed 0 (all 24 `repair-all` files are `s=0`), so for the
+  constrained and unconstrained arms repair compile@k is only available at k = 1 until A is re-run. **Do not compute compile@k for k > 1
+  where the shipped arms lack the draws; do compute compile@1..4 for B and C on every family.**
+  Upper bound on OpenRouter calls ≈ 159×4×3 (synth) + 159×4×3 (translate) + 292×4×3 (repair) ≈ 7,300; early stopping lowers it.
+- A is not 100% even when it terminates (shipped `_c`: 2.2% synth / 2.5% translate / 9.4% repair of terminated runs fail `tsc`; ~83% of
+  non-terminated synth runs fail). Classify A outcomes: accepted+compiles / accepted+`tsc` error (checks outside the paper's type model,
+  e.g. TS2454, TS7005, TS2367, TS2352, TS2769) / stopped by "```" substring inside a literal (`sampling.py:57,339-341`) / max_tokens /
+  timeout (`crashed == ''`) / crash. Compile success ≠ correctness; state this when reporting.
 
-```
-infra/
-  hosts.txt            svivum-1 ... svivum-10
-  config.env           pinned versions, paths, model list, tsc version
-  lib.sh               ssh/rsync helpers (parallel via xargs -P), logging
-  00_probe.sh          per-VM inventory -> infra/inventory/<host>.txt
-  10_setup.sh          idempotent per-VM setup (run via lib.sh on all hosts)
-  11_fetch_models.sh   download weights once, distribute to the other VMs
-  20_dispatch.sh       shard a manifest over hosts, start workers in tmux/nohup
-  worker.sh            per-VM job runner (claims jobs, logs, writes done markers)
-  30_collect.sh        rsync results + logs back
-  90_status.sh         per-host progress, GPU use, failed jobs
-manifests/
-  make_manifest.py     emits jobs.jsonl: id, est_cost, min_vram_gb, cmd, outputs
-artifact/              wrapper to build A's manifest from the artifact's own matrix
-loop/                  run_loop.py (B), prompts reused from the artifact's repair prompt
-opencode/              harness + config for C
-analysis/              compile@k from results_paper; metrics for A/B/C
-```
+## Steps
 
-## Infra design
+### 0. Analysis from shipped data (no API, run first)
+- `analysis/compile_at_k.py`: per model × task (synth, translate, repair) on HumanEval: compile@k (k = 1..4) for `_nc` and `_c`, A's outcome
+  classes, `tsc` error-code histogram. First reproduce Table 2 HumanEval counts (e.g. Qwen2.5-32B synth: vanilla 17, types 2). Run the
+  Rust-pre-check parity check here.
 
-1. **Probe first (`00_probe.sh`).** Per VM: OS, GPU model/count/VRAM, driver + CUDA, free disk, RAM,
-   conda/node/cargo presence, outbound access to Hugging Face, PyPI, npm, crates.io, GitHub, and whether a
-   shared filesystem exists. Everything below depends on this. **[ASK]**
-2. **Idempotent setup (`10_setup.sh`).** Safe to re-run. Pins: repo commit, Python 3.11, torch build,
-   `transformers` revision, Node 20.16.0, an exact `typescript` version recorded in `config.env`.
-   Builds `ts_parser`. Ends with a self-check (import test, `tsc --version`, parser smoke test, `pytest test`).
-3. **Models (`11_fetch_models.sh`).** ~280 GB of bf16 weights across the six models. Download once
-   (needs HF token and acceptance of the Gemma 2 EULA, a human step), then distribute by shared FS or rsync.
-4. **Dispatch.** The manifest assigns each job a `min_vram_gb`. Hosts are matched by VRAM. Two modes:
-   - shared filesystem: pull-based queue, workers claim jobs with atomic `mkdir` locks;
-   - no shared FS: static shards, greedily balanced by estimated cost, with a `rebalance` command.
-   Workers run under `tmux`/`nohup`, write per-job logs, skip jobs with a done marker, and retry failures
-   a bounded number of times. The artifact's own scheduler re-queues crashed jobs the same way.
-5. **Reproducibility metadata.** Each job records git commit, `pip freeze`, `tsc`/node versions, GPU
-   model, driver, seed, command line. Results are never overwritten.
-6. **Collection and status.** `30_collect.sh` rsyncs back. `90_status.sh` compares `.jsonl` line counts
-   with the expected instance counts (HumanEval 159, MBPP 384) and shows GPU utilization.
+### 1. Infra for CPU VMs
+- `infra/hosts.txt`, `lib.sh` (parallel ssh/rsync), `00_probe.sh` (CPU/RAM/disk, network to OpenRouter and OpenCode, node/npm),
+  `10_setup.sh` (idempotent: Python 3.11, Node 20.16.0, pinned `typescript`, OpenCode CLI, artifact repo at commit `3486122b3e98…` for
+  `util.py`/prompts), `20_dispatch.sh` + `worker.sh` (static shards by problem, done markers, bounded retries, per-job logs), `30_collect.sh`,
+  `90_status.sh`. No torch/CUDA/Rust. VMs parallelise `tsc` and OpenCode sessions; API rate limits bound throughput.
 
-## Run A: artifact re-run
+### 2. Run C first: OpenCode (context only)
+- Pick a free model from the live OpenCode Zen list (`/zen/v1/models`); record id and date. Per-problem workspace: stub file with the
+  signature, the problem's tests in a separate file for type-checking only, `tsconfig.json` matching the `tsc` flags above; web tools denied;
+  step and wall-clock caps. `opencode run --model … --format json --dir …` (verify flags with `opencode run --help`, docs differ between V1/V2).
+- Score the final file with our compile check; log events, tokens, `tsc` invocations. **K = 4 independent OpenCode sessions per problem**
+  (fresh workspace each), so compile@1..4 can be computed for C. Pilot on 3 problems, then synth (159), translate and repair, as far as the
+  free tier allows; report which families completed.
 
-- Build the manifest from the artifact's matrix (models x subsets x seeds x tasks x constrained) plus
-  repair. Repair needs the repair datasets (`experiments/main/repair_datasets`, or regenerate with
-  `create_*_repair_dataset.sh`).
-- Staged, to avoid burning days on a broken setup:
-  - **G1 smoke:** Gemma 2B, 3 problems, constrained and unconstrained, one VM.
-  - **G2:** artifact `pytest test` passes.
-  - **G3 validation:** reproduce one paper cell (Gemma 2B, MBPP, synth, ~4 h) and compare with
-    `results_paper/` and Table 2. Sampling at temperature 1 with GPU nondeterminism means matching
-    **statistically, not exactly**. Define the tolerance up front.
-  - **G4 scale:** the remaining matrix, smallest models first.
-- Subset option: if only some VMs have 80 GB GPUs, run Gemma 2B/9B everywhere, and the large models only on
-  the big-GPU hosts.
+### 3. Run B: `loop/run_loop.py` on OpenRouter
+- Imports from the artifact (unmodified): `format_prompt_to_question`, system prompts, `extract_code`, `cutoff`.
+- Generation: OpenRouter text-completions endpoint with the locally templated prompt (Qwen tokenizer only), `temperature 1`, `max_tokens 1000`,
+  `stop ["```"]`, `seed` (recorded; may be ignored). Program = prefill + completion. Verify OpenRouter serves Qwen2.5-32B-Instruct on the
+  completions endpoint and pin the upstream provider/quantization if routing allows; record whichever provider served each call.
+  Fallback to chat completions only if needed, documented.
+- R = 2 (configurable), K = 4 draws for every family including repair; log every round (tokens in/out, calls, `tsc` output, compiled, wall-clock) so smaller budgets can be read off.
+- Families: synth (159 × seeds 0-3), translate (`experiments/translation/humaneval-x/dataset.json`), repair
+  (`repair_datasets/humaneval_repair_dataset.jsonl`, 292 rows). Output jsonl keeps the artifact's fields.
+- **Validation gate**: round-0 compile errors within sampling noise of shipped Qwen2.5-32B `_nc` HumanEval synth (17/636). Then a 10-problem
+  pilot for cost and rate limits.
 
-## Run B: simple loop
+### 4. Record in the repo (done 2026-12-15; keep the NOTES.md checklist updated)
+- `PLAN.md`: this plan.
+- `NOTES.md`, **progress checklist** (kept up to date as the plan is executed; tick items with the date and a pointer to results/commits):
+  - [ ] PLAN.md and NOTES.md updated (this step)
+  - [ ] 0. `analysis/compile_at_k.py` on shipped data; Table 2 HumanEval counts reproduced; Rust-pre-check parity check
+  - [ ] 1. Infra scripts written; `shellcheck` clean; probe + setup on one VM; then all ten
+  - [ ] 2. C: free model chosen and recorded; 3-problem pilot; synth; translate; repair
+  - [ ] 3. B: OpenRouter model/endpoint/provider verified; stub-LLM local test; validation gate; 10-problem pilot; synth; translate; repair
+  - [ ] Results: compile@k tables (A where available, B, C), B cost distributions, A outcome classes
+- `NOTES.md`, content:
+  - **Run A postponed**: needs logits. Options later: rented 80 GB GPU, CPU-only small model (slow; no KV cache for Gemma 2 in this code),
+    or a provider with verified `top_logprobs`/`logit_bias`.
+  - **Failure mechanisms of A** found in shipped data: `tsc --strict` checks outside the type model; "```" substring stop inside literals
+    (51 synth cases); non-termination via type cycles (`T => T` suffixes) when the current type differs from the required type (Fig. 9:
+    `string` inside `r.push(…)` with `r: number[]`), plus forced low-probability tokens (`resamples` log) and repetition.
+  - **Synthesis of the paper's trade-offs** (from our discussion):
+    - Strengths: sound per-prefix guarantee for its type model; more than halves compile errors across 2B-34B models; no extra LLM calls;
+      cheap per token in the common case (99.4% of steps need one check); helps small models most, where self-repair is weak (Gemma 2B
+      fixes 33.5% of HumanEval failures unaided); composes with repair loops.
+    - Weaknesses: needs full logits (no closed APIs); covers a TypeScript subset and its type model ≠ `tsc --strict`; guarantee only on
+      termination, and constraining can cause non-termination; local renormalization can distort the sequence distribution (cf. Park et al.,
+      *Grammar-Aligned Decoding*, NeurIPS 2024; not checked); modest pass@1 gains (+3.5% synth, relative); prototype overhead (+39-52% median
+      wall-clock, Python parser, full-prefix decode per candidate, Gemma without KV cache); harness quirks (semicolon injection, "```"
+      substring stop, suspected EOS-after-rejection bug); per-language engineering cost.
+    - Evaluation gaps: no agent/`tsc`-loop baseline; models up to 34B only; compile errors already rare for strong models.
+    - Trade-off model: constraining pays off when per-token check cost × (1 + r) < (1/p − 1) × per-token LLM cost (p = unconstrained success rate);
+      richer type systems (refinement types with SMT) raise the check cost and the benefit together; checking at coarser granularity
+      (statement boundaries) is the middle ground.
 
-- Same task prompts, tests and instance sets as A. Reuse the artifact's repair prompt wording
-  ("This output produced an error: ... Write the program again, and make sure to fix the error this time.",
-  `inference_multiple.py`) so only the mechanism differs.
-- Per problem: generate, write to a temp project, run `tsc`, stop if clean, otherwise feed the errors back.
-  Up to K rounds (K in {1, 2, 4, 8}, record every round so budgets can be cut off after the fact).
-- Hidden tests are not shown to the model. Tests run only for the final pass@1 and for reporting.
-- Log per problem and round: tokens generated, LLM calls, `tsc` runs, wall-clock, compiler errors,
-  whether the program compiled, whether tests passed.
-- Serving: vLLM would be much faster than the HF loop (batching), and no logits access is needed. Different
-  sampler, so check that single-round unconstrained compile-error counts agree with A's unconstrained
-  (`_nc`) results within noise. **[ASK]**
-- Same `tsc` version as the one used to score A, and note that the constrained arm's checker is stricter
-  than `tsc`.
-- Optional arms: resample-without-feedback (best-of-n) as the cheap baseline, and constrained decoding inside
-  the loop (hybrid).
+## Critical files
+- Reuse (artifact, unmodified): `experiments/main/inference_multiple.py`, `experiments/main/inference_multiple_repair.py`,
+  `experiments/main/util.py`, `experiments/main/results_paper/`, `experiments/main/repair_datasets/humaneval_repair_dataset.jsonl`,
+  `experiments/translation/humaneval-x/dataset.json`.
+- Create/update under `type-constraining-vs-agent/`: `PLAN.md`, `NOTES.md` (now); later `analysis/compile_at_k.py`, `infra/*`, `opencode/*`,
+  `loop/run_loop.py`.
 
-## Run C: OpenCode (context only)
+## Verification
+- `compile_at_k.py` reproduces Table 2's HumanEval counts from shipped files before reporting anything new; parity check passes.
+- Loop harness tested locally with a stub LLM and real `tsc`: a known-bad program is fed back with the exact repair wording and converges; a
+  shipped `compilable` gets the same `tsc` verdict as its shipped `compiler_output`.
+- `shellcheck` on infra; probe + setup on one VM, then all ten; same `tsc --version` everywhere.
+- C pilot checks the workspace (tests not runnable by the agent) and log capture; B validation gate, then pilot.
 
-- Serve the model behind an OpenAI-compatible endpoint (vLLM) and point OpenCode at it through its provider
-  config, run non-interactively per task. **I have not checked OpenCode's current CLI flags or config
-  schema; verify against its docs before scripting.**
-- Each task gets a fresh workspace: stub file with the function header, `tsconfig.json`, `tsc` available.
-  Tests hidden. No web access.
-- Scoring uses our own harness on the final file, never the agent's own claim of success.
-- Capture the session transcript, token counts, and the number of `tsc` invocations. Cap steps and tokens.
-- Likely candidates: Qwen2.5-32B-Instruct only, because the other paper models may not support tool calling
-  reliably. A newer tool-calling model could be added, labeled as not comparable to A and B.
-
-## Order of work
-
-1. Compile@k from `results_paper` (CPU only, immediate result).
-2. `00_probe.sh`, then answer the questions below.
-3. Common infra (`lib.sh`, `10_setup.sh`, `11_fetch_models.sh`, dispatch, status, collect).
-4. Run A, gates G1 to G4.
-5. Loop harness (B), tested locally with a stub LLM and real `tsc`, then on the VMs.
-6. OpenCode harness (C).
-7. Analysis scripts.
-
-## Questions **[ASK]**
-
-1. GPUs on `svivum-*`: how many per VM, which model, how much VRAM? Are the 27B-34B models feasible?
-2. Is there a shared filesystem across the VMs? How do you reach them (ssh user, jump host, key)?
-3. OS, conda/node/rust presence, sudo rights, outbound internet and proxy rules?
-4. Hugging Face token and Gemma EULA accepted?
-5. Scope of A: full 144 jobs, or a subset (which models/subsets/seeds)? Time and cost limit?
-6. Loop (B): K, hidden tests, vLLM vs. the artifact's HF sampler, extra arms?
-7. OpenCode (C): which model(s)?
+## Open items
+- OpenRouter: Qwen2.5-32B-Instruct availability on the completions endpoint, provider pinning, budget cap.
+- OpenCode free-tier rate limits and data terms.
