@@ -25,7 +25,10 @@ Tick items with the date and a pointer to results or commits. Design: `PLAN.md`.
   parity check passed (2026-12-15; `analysis/results/step0_report.md`, findings in "Step 0 results" below)
 - [x] Environment: Docker image with all CPU-side dependencies, built and smoke-tested (2026-12-15; `DEPENDENCIES.md`,
   `docker/`)
-- [ ] 1. Infra scripts written; `shellcheck` clean; probe + setup on one VM; then all ten
+- [x] 1a. Infra scripts written (`infra/`, see `infra/README.md`); `shellcheck` clean; tested end to end over ssh against
+  two fake hosts, with retries, stop/resume, dead-host re-sharding and dedup; smoke runner: 344/344 shipped verdicts
+  reproduced (2026-12-15)
+- [ ] 1b. On the real VMs: `00_probe.sh`, `10_setup.sh`, smoke experiment (2,440 jobs, all `agree`) — needs the user
 - [ ] 2. C (OpenCode): free model chosen and recorded; 3-problem pilot; synth; translate; repair
 - [ ] 3. B (`tsc` loop, OpenRouter): model/endpoint/provider verified; stub-LLM local test; validation gate; 10-problem pilot; synth; translate; repair
 - [ ] Results: compile@k tables (A where available, B, C), cost distributions, A outcome classes

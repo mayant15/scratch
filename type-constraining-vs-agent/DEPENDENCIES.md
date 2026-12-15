@@ -11,9 +11,10 @@ The VMs need only Docker. Built and smoke-tested on 2026-12-15 (see "Verified" b
 | ~3 GB free disk per image copy (image: 2.7 GB on disk, 690 MB compressed) | Python + Node + OpenCode + tokenizer + artifact |
 | Outbound HTTPS **at run time**: `openrouter.ai` (B), `opencode.ai` (C, Zen free models) | the only network the experiments use |
 | Outbound HTTPS **at build time only**: Docker Hub (or `mirror.gcr.io`), `deb.debian.org`, `registry.npmjs.org`, `pypi.org`/`files.pythonhosted.org`, `github.com`, `huggingface.co` | not needed on VMs that `docker load` a prebuilt image |
-| `ssh` from your workstation to every VM | dispatch (step 1 infra scripts) |
+| `rsync`, `flock`, `timeout`, `setsid`, GNU `xargs`, `curl` (Debian/Ubuntu: `rsync util-linux coreutils findutils curl`) | job workers (`infra/worker.sh`); `infra/00_probe.sh` checks them |
+| key-based `ssh` from the controller (your workstation or one VM) to every VM; controller has bash ≥ 4.4, ssh, rsync, awk, git | `infra/*.sh` |
 
-Nothing else goes on the host: no Python, Node, `tsc`, torch, CUDA or Rust.
+Nothing else goes on the host: no Python, Node, `tsc`, torch, CUDA or Rust. Day-to-day use: `infra/README.md`.
 
 ## Inside the image
 

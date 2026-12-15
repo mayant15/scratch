@@ -1,0 +1,11 @@
+# One VM per line (ssh host name or alias). Blank lines and # comments are ignored.
+svivum-1
+svivum-2
+svivum-3
+svivum-4
+svivum-5
+svivum-6
+svivum-7
+svivum-8
+svivum-9
+svivum-10
