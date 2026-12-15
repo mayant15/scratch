@@ -211,6 +211,17 @@ Refinement types make CE_L harder, not just slower:
 - Compare compile rate and pass@1 among compiling samples: end-rejection vs per-token constraining vs agent
   with compiler feedback, at matched token / LLM-call budgets.
 
+## Aside: related paper to read
+
+- *The Alignment Problem in Constrained Code Generation* (2026), https://arxiv.org/pdf/2606.21619
+  (authors and full details not recorded; **not read yet**, only seen in search snippets).
+  Re-runs constrained vs. unconstrained decoding on the same TypeScript HumanEval and MBPP data, measuring
+  the share of outputs that pass the TypeScript compiler, with 10 seeds per model and decoding strategy on
+  HumanEval. Possibly relevant to the distribution-distortion question (per-token masking vs. conditioning
+  on the whole program). Not an agent-with-compiler comparison.
+- **TODO (later):** read it, and look at how they implement a "complete" constrainer (as opposed to the
+  sound-but-incomplete TypeScript subset in the reference implementation).
+
 ## Open questions
 
 - Compute budget for the comparison: tokens, wall-clock, or LLM calls? (Is wall-clock a metric we care about at all, given the unoptimized implementation?)
