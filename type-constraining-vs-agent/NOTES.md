@@ -397,7 +397,7 @@ Still open:
 ## vLLM server and C backends, 2026-12-15
 
 - **Decision (user):** drop OpenRouter. One vLLM server (`serve/serve_vllm.sh`, Qwen2.5-32B-Instruct bf16) serves B,
-  and C when `TCVA_OC_BACKEND=vllm`. C defaults to OpenCode Go (`deepseek-v4.1-flash`, model to be confirmed). This
+  and C when `TCVA_OC_BACKEND=vllm`. C defaults to OpenCode Go with `deepseek-v4.1-flash` (confirmed by the user, 2026-12-15). This
   supersedes "free tier first" for C.
 - **A cannot use the server.** Algorithm 1 masks the next-token distribution inside the artifact's own decoding loop
   (a prefix-automaton check per candidate token), which needs logits in-process; an OpenAI-style server returns
