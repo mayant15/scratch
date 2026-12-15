@@ -3,6 +3,12 @@
 Status: approved design, Dec 2026. Supersedes the earlier GPU-based plan (see git history).
 Progress is tracked in the checklist at the top of `NOTES.md`.
 
+## Status updates
+
+- 2026-12-15: OpenRouter does not serve Qwen2.5-32B-Instruct; B is endpoint-agnostic and its model is pending a
+  decision (NOTES.md, "Implementing B and A: findings"). A is implemented (`a/`) but needs a GPU machine to run.
+  How to run everything: RUNBOOK.md.
+
 ## Context
 
 We want to know whether per-token type-constrained decoding (Mündler et al., *Type-Constrained Code Generation with Language

@@ -31,6 +31,7 @@ def metric_rows(rows):
         "LLM steps / calls": lambda r: r.get("steps", r.get("calls")),
         "tool calls": lambda r: sum((r.get("tool_calls") or {}).values()) if "tool_calls" in r else None,
         "tcheck / tsc calls": lambda r: r.get("n_tcheck", r.get("n_tsc")),
+        "LLM calls (B)": lambda r: r.get("calls"),
         "input tokens": lambda r: tok(r, "input"),
         "output tokens": lambda r: tok(r, "output"),
     }
@@ -47,6 +48,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("results")
     ap.add_argument("--out")
+    ap.add_argument("--shipped", help="artifact results dir (results_paper) for the B validation gate")
+    ap.add_argument("--shipped-model", help="e.g. Qwen_Qwen2.5-32B-Instruct (file-name form)")
     a = ap.parse_args()
     rows = [json.loads(line) for line in open(a.results)]
     lines = [f"# Run report: `{a.results}`", "", f"{len(rows)} draws. "
@@ -67,6 +70,44 @@ def main():
             else:
                 cells.append(f"{100 * sum(compile_at_k(len(v), sum(v), k) for v in probs.values()) / len(probs):.1f}")
         lines.append(f"| {fam} | {len(probs)} | {nmin}-{max(len(v) for v in probs.values())} | " + " | ".join(cells) + " |")
+
+    if any("rounds" in r for r in rows):  # B: compile@k after at most R' retries, read off the per-round log
+        Rmax = max(r.get("R", 0) for r in rows)
+        lines += ["", "## B: compile@k by retry budget R' (first compiling round within R'+1 calls)", "",
+                  "| Family | R' | @1 | @2 | @3 | @4 |", "|---|---|---|---|---|---|"]
+        for fam in ("synth", "translate", "repair"):
+            for rr in range(Rmax + 1):
+                probs = collections.defaultdict(list)
+                for r in rows:
+                    if r["family"] == fam and "rounds" in r:
+                        probs[r["key"]].append(any(x["compiles"] for x in r["rounds"][:rr + 1]))
+                if not probs:
+                    continue
+                nmin = min(len(v) for v in probs.values())
+                cells = [f"{100 * sum(compile_at_k(len(v), sum(v), k) for v in probs.values()) / len(probs):.1f}"
+                         if k <= nmin else "–" for k in range(1, 5)]
+                lines.append(f"| {fam} | {rr} | " + " | ".join(cells) + " |")
+
+    if a.shipped and a.shipped_model:  # validation gate: B round 0 vs the shipped unconstrained run, same model
+        lines += ["", f"## Validation gate: B round 0 vs shipped unconstrained `{a.shipped_model}`", "",
+                  "| Family | B round 0 errors / draws | shipped errors / draws | shipped seeds |", "|---|---|---|---|"]
+        for fam, task in (("synth", "synth"), ("translate", "translate"), ("repair", "repair-all")):
+            b0 = [r["rounds"][0]["compiles"] for r in rows if r["family"] == fam and "rounds" in r]
+            sh, seeds = [], []
+            for f in sorted(Path(a.shipped).glob(f"humaneval_{a.shipped_model}_s=*_t=1_{task}_nc.jsonl")):
+                seeds.append(f.name.split("_s=")[1][0])
+                seen = set()
+                for line in open(f):
+                    x = json.loads(line)
+                    if x["instance_id"] in seen:  # some shipped files contain duplicate rows
+                        continue
+                    seen.add(x["instance_id"])
+                    sh.append(x["compiler_output"] == "")
+            if b0 or sh:
+                lines.append(f"| {fam} | {b0.count(False)} / {len(b0)} | {sh.count(False)} / {len(sh)} | {','.join(seeds)} |")
+        lines.append("")
+        lines.append("Gate: B's round-0 error rate should be within sampling noise of the shipped rate (e.g. a two-sided "
+                     "Fisher exact test, p > 0.05). If not, check the prompt, endpoint, provider and quantization first.")
 
     lines += ["", "## Cost per draw", "", "| Family | Metric | Median | p95 | Max |", "|---|---|---|---|---|"]
     for fam in ("synth", "translate", "repair"):

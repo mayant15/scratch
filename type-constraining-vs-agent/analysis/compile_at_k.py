@@ -143,6 +143,10 @@ TS_CODE = re.compile(r"error (TS\d+)")
 
 def report(args):
     data = load(args.results)
+    # Models in Table 2 order, then any other model found (e.g. a re-run of A with another model).
+    known = dict(MODELS)
+    models = [(m, l) for m, l in MODELS if any(k[0] == m for k in data)] + \
+             [(m, m) for m in sorted({k[0] for k in data}) if m not in known]
     out = []
     w = out.append
     w("# Step 0: compile@k and failure analysis from shipped results (HumanEval)\n")
@@ -155,7 +159,7 @@ def report(args):
     w("| Model | Task | Samples | Vanilla (paper) | Vanilla (ours) | Types (paper) | Types emulated (ours) | Raw c errors |")
     w("|---|---|---|---|---|---|---|---|")
     mismatches = 0
-    for model, label in MODELS:
+    for model, label in models:
         for task in TASKS:
             nc, c = data.get((model, task, "nc"), {}), data.get((model, task, "c"), {})
             samples = van = emu = raw = 0
@@ -168,8 +172,8 @@ def report(args):
                         if cr is None or not compiles(cr):
                             emu += 1
             raw = sum(not compiles(r) for rows in c.values() for r in rows.values())
-            pv, pt = TABLE2[model][task]
-            flag = "" if (van, emu) == (pv, pt) else " ⚠"
+            pv, pt = TABLE2.get(model, {}).get(task, ("–", "–"))
+            flag = "" if (van, emu) == (pv, pt) or model not in TABLE2 else " ⚠"
             mismatches += flag != ""
             w(f"| {label} | {task} | {samples} | {pv} | {van}{flag} | {pt} | {emu}{flag} | {raw} |")
     w(f"\nRows not matching the paper: {mismatches}.\n")
@@ -179,7 +183,7 @@ def report(args):
     w("Reported only where every problem has at least k draws (synth/translate: 4 seeds; repair: 1 run per instance).\n")
     w("| Model | Task | Arm | @1 | @2 | @3 | @4 |")
     w("|---|---|---|---|---|---|---|")
-    for model, label in MODELS:
+    for model, label in models:
         for task in TASKS:
             for arm in ("nc", "c"):
                 seeds = data.get((model, task, arm), {})
@@ -199,7 +203,7 @@ def report(args):
         cnt = collections.Counter()
         nonterm_ok = 0
         total = 0
-        for model, _ in MODELS:
+        for model, _ in models:
             for rows in data.get((model, task, "c"), {}).values():
                 for r in rows.values():
                     total += 1
@@ -212,13 +216,15 @@ def report(args):
                         fence_evidence["total"] += 1
                         fence_evidence["unclosed braces in compiled program"] += brace_balance(r["compilable"].split("declare var require")[0]) > 0
                         fence_evidence["generation ends in ``` (fence)"] += gen.rstrip().endswith("```")
+        if not total:
+            continue
         cells = [f"{cnt[k]} ({100 * cnt[k] / total:.1f}%)" for k in classes]
         w(f"| {task} | {total} | " + " | ".join(cells) + f" | {nonterm_ok} |")
     w("\nNon-terminated runs split by kind (stuck = < 400 generated chars but > 500 resampled steps; runaway = the rest):\n")
     w("| Task | Model | max_tokens stuck | max_tokens runaway | timeout stuck | timeout runaway |")
     w("|---|---|---|---|---|---|")
     for task in TASKS:
-        for model, label in MODELS:
+        for model, label in models:
             k = collections.Counter()
             for rows in data.get((model, task, "c"), {}).values():
                 for r in rows.values():

@@ -32,7 +32,13 @@ Tick items with the date and a pointer to results or commits. Design: `PLAN.md`.
 - [x] 2a. C runner written (`opencode/run_opencode.py`, `tcheck`, `common/tasks.py`, `analysis/runs_report.py`); tested
   with a stub LLM end to end (64 jobs) and the quota circuit breaker against the real free tier (2026-12-15)
 - [ ] 2b. C on the VMs: `c_stub`, `c_pilot` (108 sessions), re-estimate, `c` (2,440 sessions) — see `RUNBOOK.md`
-- [ ] 3. B (`tsc` loop, OpenRouter): model/endpoint/provider verified; stub-LLM local test; validation gate; 10-problem pilot; synth; translate; repair
+- [x] 3a. B implemented (`loop/run_loop.py`): prompts byte-identical to all 1,631 shipped Qwen2.5-32B and 1,564 shipped
+  Gemma 2 27B HumanEval draws; stub test end to end incl. retries; `runs_report.py` has the R' table and the
+  validation gate (2026-12-15)
+- [ ] 3b. B model decision (OpenRouter Gemma 2 27B int4 vs. self-hosted Qwen2.5-32B bf16), then pilot + gate, full run
+- [x] A implemented (`a/`): GPU image + runner around the unmodified artifact; tested on CPU with Qwen2.5-0.5B-Instruct
+  (all 3 families, constrained + unconstrained, problem 0) (2026-12-15)
+- [ ] A run: needs a GPU machine (~80 GB GPU memory for 32-34B, 17-46 GPU-h per model constrained)
 - [ ] Results: compile@k tables (A where available, B, C), cost distributions, A outcome classes
 
 ---
@@ -323,6 +329,28 @@ Full tables: `analysis/results/step0_report.md` (regenerate with `python3 analys
 - **Cost of A vs. sampling** (shipped `time_taken`, HumanEval, all families, K = 4): constrained decoding takes 24-68 s
   per draw vs. 6.5-26 s unconstrained, i.e. 3.4x (Qwen2.5-32B) to 10x (Gemma 2B) the wall-clock; 17-46 GPU-h per
   model for a full run. Relevant for the trade-off: B's extra calls must be weighed against this, not against zero.
+
+## Implementing B and A: findings (2026-12-15)
+
+- **OpenRouter does not serve Qwen2.5-32B-Instruct** (only the 32B Coder and 72B variants). Of the paper's six models
+  only Gemma 2 27B is there, from one provider (NextBit) at int4. So "B on OpenRouter with Qwen2.5-32B" is not possible;
+  B is endpoint-agnostic (OpenAI-compatible completions) and the choice is pending: Gemma 2 27B int4 on OpenRouter
+  (validation gate decides) or Qwen2.5-32B bf16 via vLLM on the GPU machine needed for A anyway.
+- **B design detail**: retries pass only the latest (program, error), formatted exactly like the artifact's repair
+  prompt; so every B round >= 1 is an artifact repair task on B's own previous output.
+- **Artifact discrepancies** found while re-implementing (none change the conclusions, all recorded for A/B):
+  1. The released code appends the Qwen-only system line as "block.\n\nDo not include test cases in the code." but
+     every shipped Qwen generation has "block.\nDo not include test cases in the code.\n": the shipped Qwen results
+     came from a slightly different version. B follows the shipped prompts (byte-identical); A re-runs the released code.
+  2. At the pinned commit neither inference script accepts `--try_top_k`, which both drivers pass; `fire` then exits 2
+     after each run and the drivers' crash-retry loop would never finish. Both scripts hard-code try_top_k = 1e13.
+     `a/run_a.sh` omits the flag.
+  3. With a task filter (`--task_id`), finished instances are not skipped, so re-runs append duplicates; this likely
+     explains the shipped Qwen translate seed-0 file with 226 rows for 159 problems.
+  4. Unpinned dependencies have drifted: a fresh install pulls pyarrow 26 (needs numpy 2) next to numpy 1.26, and
+     `datasets` fails to import. `a/constraints.txt` pins pyarrow 18.1.0.
+- **CPU smoke test of A** (Qwen2.5-0.5B-Instruct, problem 0): constrained synth ran to max_tokens emitting "000…"
+  (95 s), the degenerate non-termination pattern from step 0, on a tiny model.
 
 ## Synthesis: the paper's trade-offs (from our discussion)
 

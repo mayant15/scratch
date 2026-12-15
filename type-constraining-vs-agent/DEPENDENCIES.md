@@ -26,7 +26,7 @@ Nothing else goes on the host: no Python, Node, `tsc`, torch, CUDA or Rust. Day-
 | `@types/node` | **not installed** | — | parity check: `tsc` alone agrees with all shipped verdicts (922/922 syntax errors, 200/200 compiling, 200/200 type errors) |
 | OpenCode CLI (`opencode-ai`) | 1.19.6 | C | `opencode run -m provider/model --format json --dir …` confirmed in `--help` |
 | Python packages | exact pins in `docker/requirements.lock` (top level in `docker/requirements.txt`) | B, analysis | transformers 5.27.1 + jinja2 (tokenizer and chat template only), datasets 3.6.0, huggingface_hub, openai (OpenRouter client), attrs (artifact `util.py`), fire, tqdm |
-| Qwen2.5-32B-Instruct tokenizer | baked in `HF_HOME=/opt/hf` | B (local chat template) | `HF_HUB_OFFLINE=1`: no Hugging Face at run time |
+| Tokenizers: Qwen2.5-32B-Instruct, Gemma 2 27B (public mirror `unsloth/gemma-2-27b-it`) | baked in `HF_HOME=/opt/hf` | B (local chat template) | `HF_HUB_OFFLINE=1`: no Hugging Face at run time. Mirror verified: prompts match all 1,564 shipped Gemma 2 27B draws byte for byte |
 | HumanEval-TS (MultiPL-E `humaneval-ts`, test) | `/opt/data/humaneval-ts.jsonl`, 159 problems | B, C | names and prompts identical to the shipped results (159/159) |
 | Artifact repo | commit `3486122b3e98…`, `/opt/artifact` (`$ARTIFACT_DIR`) | all | prompts, `util.py`, `results_paper/`, repair + translation datasets; read-only |
 | git, jq, curl, ripgrep, tini | Debian | OpenCode tools, scripts | |
@@ -81,3 +81,19 @@ docker run --rm --env-file ~/.config/tcva/secrets.env -v "$PWD/runs:/work/runs" 
 
 Not verified yet: OpenRouter and OpenCode Zen reachability from the VMs (step 1 `00_probe.sh`), and OpenCode
 writing its state as uid 1000 inside a real session (C pilot).
+
+## Run A image (GPU machine, not the VMs)
+
+`a/Dockerfile` builds a separate image, `tcva-a`, around the unmodified artifact. Contents:
+- Python 3.11;
+- torch 2.5.1 + CUDA 12.4 (or CPU, for tests);
+- flash-attn 2.7.3 (prebuilt wheel);
+- Node 20.16.0 and `tsc` 5.7.2 (global, for the artifact's `npx tsc`);
+- Rust 1.83.0 and the artifact's `ts_parser`;
+- the artifact at the pinned commit, installed with `pip install -e`, with `a/constraints.txt` pinning
+  pyarrow 18.1.0 (unpinned dependencies have drifted).
+
+The host needs Docker and the NVIDIA container toolkit, ~80 GB of GPU memory for the 32–34B models in bf16, and
+~70 GB of disk for weights. Gated models (Gemma 2) need `HF_TOKEN` in the secrets file. `a/serve_vllm.sh`
+(vllm/vllm-openai:v0.35.0) serves Qwen2.5-32B-Instruct for B's option 2. The CPU variant was built and tested
+here; the CUDA variant has not been built here (its wheel URLs were checked to exist).

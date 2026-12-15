@@ -43,12 +43,36 @@ Background is in `PLAN.md` (design) and `NOTES.md` (findings and the progress ch
 | 5 | **C pilot** (decision: free tier first; if it trips the circuit breaker, stop and ask the human which fallback to use: no fallback is pre-approved) | same with `infra/experiments/c_pilot.env` (108 sessions: 3 problems per family × 4 seeds) | no `STOPPED`; ≥ 95% of jobs done; run `analysis/runs_report.py` and look at wall-clock, steps, `peeked_harness`, timeouts | ~5–25 min (assumes 30–120 s per session, 10 concurrent). **Unknown until run**: the free tier's quota |
 | 6 | Re-estimate C | from the pilot report: `T_full ≈ 2,440 × median wall-clock / (10 × PARALLEL)`; check that the free quota survived 108 sessions | report the estimate to the human and **ask before step 7** if it exceeds 6 h or the quota looks tight | — |
 | 7 | **C full** | `infra/experiments/c.env` (2,440 sessions) | as step 5 | ~1–4 h at `PARALLEL=2` (20 concurrent), if the quota holds |
-| 8 | B | **not implemented yet** (`loop/run_loop.py`, PLAN.md step 3). When it exists, it ships `infra/experiments/b_pilot.env` and `b.env` with the same runner contract. Needs `OPENROUTER_API_KEY` in the secrets file. Validation gate first (PLAN.md). | — | estimate: 2,440 draws × ~1.1–1.3 calls × 5–15 s / 40 concurrent ≈ 10–20 min; rate limits likely bind, so plan for up to ~1 h |
-| — | A | postponed (needs a GPU; PLAN.md, NOTES.md "Run A postponed") | — | from the shipped timings for all 3 families × K = 4 (one GPU like the paper's): Qwen2.5-32B 17 GPU-h, DeepSeek-Coder-33B 25, CodeLlama-34B 28, Gemma 2 2B/9B/27B 46/31/34 GPU-h, constrained. Unconstrained takes 4–18 GPU-h per model |
+| 8a | B pipeline test (stub, no API) | `infra/experiments/b_stub.env` | 8 jobs done; every draw compiles at round 1 | ~1 min |
+| 8b | **B pilot** — **do not run until the human has chosen B's model** (see "B: model decision" below) | `infra/experiments/b_pilot.env` (10 problems × 3 families × 4 seeds), then `python3 analysis/runs_report.py state/b_pilot/results.jsonl --shipped <artifact>/experiments/main/results_paper --shipped-model <file-name form, e.g. google_gemma-2-27b-it>` | **validation gate**: round-0 error rate within sampling noise of the shipped unconstrained rate for the same model (Fisher exact, p > 0.05) on synth; no `STOPPED` | ~5–15 min |
+| 8c | **B full** | `infra/experiments/b.env` (2,440 draws, R = 2, ≤ 7,320 calls) | as 8b | 2,440 × ~1.1–1.5 calls × 5–15 s / 40 concurrent ≈ 10–25 min; rate limits likely bind, so plan for up to ~1 h. Re-estimate from the pilot's median wall-clock |
+| 9 | A (GPU machine, not the VMs) — **do not run until the human provides a GPU machine and says go** | `docker build -f a/Dockerfile -t tcva-a:cu124 .` then `a/run_a_host.sh MODEL` per model; afterwards `python3 analysis/compile_at_k.py report --results runs_a/MODEL --out analysis/results/a_MODEL/report.md` | `torch ... cuda True` in `runs_a/MODEL/run_a.log`; first instances finish without tracebacks in `run_a.stderr.log` | from the shipped timings for all 3 families × K = 4 (one GPU like the paper's): Qwen2.5-32B 17 GPU-h, DeepSeek-Coder-33B 25, CodeLlama-34B 28, Gemma 2 2B/9B/27B 46/31/34 GPU-h, constrained. Unconstrained takes 4–18 GPU-h per model |
 
-**Total wall-clock:** steps 1–6 take ~45–75 min. C full adds ~1–4 h. B, once it exists, adds under ~1 h.
+**Total wall-clock:** steps 1–6 take ~45–75 min. C full adds ~1–4 h. B (steps 8a–c) adds ~0.5–1.5 h.
+A takes ~17–46 GPU-hours per model for the constrained run.
 The estimates for C and B rest on assumed per-call latencies. Replace them with the pilot's measured median
 wall-clock (step 6).
+
+## B: model decision (pending)
+
+B needs a completions endpoint for one of the paper's models, so that its round 0 can be validated against the
+shipped unconstrained results. As of 2026-12-15, OpenRouter serves only one paper model, Gemma 2 27B, and only from
+NextBit at int4. `b_pilot.env` and `b.env` default to that, and the validation gate decides whether int4 is close
+enough. The alternative is Qwen2.5-32B-Instruct in bf16 served by vLLM on a GPU machine (`a/serve_vllm.sh`, the same
+machine as A); see the comment block in `b.env`. **Ask the human which to use before step 8b.**
+
+## A: running on a GPU machine
+
+A runs the artifact's own inference scripts in one container per model (`a/Dockerfile`, `a/run_a.sh`), with
+the flags of the artifact's drivers. Its outputs use the shipped file names, so `analysis/compile_at_k.py` reads
+them. It is resumable: run `a/run_a_host.sh MODEL` again and finished instances are skipped. Needs:
+- Docker and the NVIDIA container toolkit;
+- ~80 GB of GPU memory for the 32–34B models (bf16);
+- ~70 GB of disk for weights;
+- `HF_TOKEN` in the secrets file for the gated Gemma 2 models.
+
+Time per model, from the shipped timings: constrained 17–46 GPU-hours, unconstrained 4–18 GPU-hours (table above).
+The CPU image (`--build-arg TORCH_VARIANT=cpu`) is only for testing with tiny models.
 
 ## Watching a run
 

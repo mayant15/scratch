@@ -12,7 +12,9 @@ FROM ${REGISTRY}python:3.11-slim-bookworm
 ARG ARTIFACT_REPO=https://github.com/eth-sri/type-constrained-code-generation.git
 ARG ARTIFACT_COMMIT=3486122b3e980006d0f848cde1ea3d424e19dd42
 ARG OPENCODE_VERSION=1.19.6
-ARG TOKENIZER_MODEL=Qwen/Qwen2.5-32B-Instruct
+# Chat templates for B (rendered locally). unsloth/gemma-2-27b-it is a public mirror of the gated google/gemma-2-27b-it
+# tokenizer; its rendered prompts match all 1,564 shipped Gemma 2 27B HumanEval draws byte for byte.
+ARG TOKENIZERS="Qwen/Qwen2.5-32B-Instruct unsloth/gemma-2-27b-it"
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git ca-certificates jq curl ripgrep tini \
@@ -51,8 +53,9 @@ RUN mkdir -p /opt/data
 RUN python - <<EOF
 from transformers import AutoTokenizer
 from datasets import load_dataset
-tok = AutoTokenizer.from_pretrained("${TOKENIZER_MODEL}")
-print("tokenizer", type(tok).__name__, len(tok))
+for name in "${TOKENIZERS}".split():
+    tok = AutoTokenizer.from_pretrained(name)
+    print("tokenizer", name, type(tok).__name__, len(tok))
 ds = load_dataset("nuprl/MultiPL-E", "humaneval-ts")["test"]
 assert len(ds) == 159, len(ds)
 ds.to_json("/opt/data/humaneval-ts.jsonl")
